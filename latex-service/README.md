@@ -20,9 +20,6 @@ fly auth login
 cd latex-service
 fly launch --no-deploy
 
-# Set up volume for faster builds (optional)
-fly volumes create latex_cache --size 1
-
 # Deploy
 fly deploy
 
@@ -77,8 +74,8 @@ docker compose up -d
 
 The default Docker target runs `scripts/smoke.cjs` before producing the final
 image. It starts a local service and uses a disposable Git repository to verify
-cached builds after seven new inputs, bibliography output, all three engines,
-PDF text, and thumbnails. It uses no production data or credentials. Temporary
+clean builds after seven new inputs, bibliography output, all three engines,
+PDF text, thumbnails, exact commit checkout, and nested main files. It uses no production data or credentials. Temporary
 fixtures and generated font caches remain in the intermediate test stage.
 
 JavaScript dependencies are installed with `npm ci` from `package-lock.json`;
@@ -97,7 +94,7 @@ node latex-service/scripts/smoke.cjs
   requests expire after 60 seconds; queue capacity and shutdown errors return
   HTTP 503 with `Retry-After: 30`.
 - Compilation requests have a nine-minute total deadline, including queueing,
-  Git operations, sparse recovery, and compilation. Each compiler invocation
+  Git operations and compilation. Each compiler invocation
   still has a five-minute limit. Deadline failures use the existing HTTP 400
   response with `timedOut: true`, so Convex does not automatically repeat them.
 - Thumbnails use a separate queue with one active conversion and two waiting
@@ -115,14 +112,19 @@ node latex-service/scripts/smoke.cjs
   durable background job queue.
 - Progress callbacks have a five-second timeout. They cannot block a job
   indefinitely.
-- When cached dependencies omit new source files, the service tries up to five
-  individual-file recoveries, then performs one full checkout and compile retry.
-  The same total deadline covers this fallback. It can download more data for
-  reorganized papers, but avoids failing just because TeX reports one missing
-  input at a time.
+- Every compilation uses a new shallow checkout with all source files and an
+  empty output directory. No repository, auxiliary files, or generated output
+  are retained between jobs. A requested commit is checked out exactly even if
+  the branch has advanced. A failed compiler exit never counts as a successful
+  build merely because a PDF exists. Output must have a PDF signature.
+- Optional diagnostic headers have a 12 KB combined budget and encode Unicode
+  filenames safely. Oversized diagnostic lists are omitted, so they cannot
+  prevent delivery of a valid PDF.
+- Dependency paths and Git hashes are collected from the completed checkout for
+  build details only. They are not used to choose files for a subsequent build.
 
 Structured logs include `queueWaitMs`, total `durationMs`, `compileMs`, status,
-cache reuse, and `nodeRssBytes`. The latter measures the Node process, **not**
+and `nodeRssBytes`. The latter measures the Node process, **not**
 the TeX subprocesses or total machine memory; use Fly machine metrics for sizing.
 `/health` also reports both queue sizes. Keep Fly's request concurrency settings
 separate from these worker limits: Git and thumbnail requests also count toward

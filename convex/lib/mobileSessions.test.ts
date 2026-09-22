@@ -64,6 +64,52 @@ describe("mobile authorization", () => {
 });
 
 describe("mobile session lifetime", () => {
+  it("renews active sessions beyond their original deadline and reschedules old cleanup jobs", async () => {
+    const { t, userId, session } = await signedIn();
+    const day = 24 * 60 * 60 * 1000;
+    vi.setSystemTime(session.expiresAt - day);
+    const renewed = await t.mutation(internal.mobileSessions.rotate, { tokenHash: "first-token", nextTokenHash: "second-token" });
+    expect(renewed?.expiresAt).toBe(Date.now() + 90 * day);
+
+    vi.setSystemTime(session.expiresAt);
+    await t.mutation(internal.mobileSessions.expireSession, { sessionId: session.sessionId });
+    expect(await t.query(internal.mobileSessions.sessionUser, { sessionId: session.sessionId })).toBe(userId);
+    expect(await t.run(ctx => ctx.db.query("mobileSessionRefreshTokens").collect())).toHaveLength(2);
+
+    vi.setSystemTime(renewed!.expiresAt - 1);
+    expect(await t.query(internal.mobileSessions.sessionUser, { sessionId: session.sessionId })).toBe(userId);
+    vi.setSystemTime(renewed!.expiresAt);
+    expect(await t.query(internal.mobileSessions.sessionUser, { sessionId: session.sessionId })).toBeNull();
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "second-token", nextTokenHash: "third-token" })).toBeNull();
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    expect(await t.run(ctx => ctx.db.get(session.sessionId))).toBeNull();
+    expect(await t.run(ctx => ctx.db.query("mobileSessionRefreshTokens").collect())).toHaveLength(0);
+  });
+
+  it("recovers an interrupted rotation without consuming another token or extending expiry again", async () => {
+    const { t, session } = await signedIn();
+    const request = { tokenHash: "first-token", nextTokenHash: "second-token" };
+    const result = await t.mutation(internal.mobileSessions.rotate, request);
+    vi.setSystemTime(Date.now() + 60_000);
+    expect(await t.mutation(internal.mobileSessions.rotate, request)).toEqual(result);
+    expect(await t.run(ctx => ctx.db.query("mobileSessionRefreshTokens").collect())).toHaveLength(2);
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "second-token", nextTokenHash: "third-token" })).not.toBeNull();
+    // An acknowledged older request cannot retrieve credentials once its replacement is used.
+    expect(await t.mutation(internal.mobileSessions.rotate, request)).toBeNull();
+    await t.mutation(internal.mobileSessions.revoke, { tokenHash: "third-token" });
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "second-token", nextTokenHash: "third-token" })).toBeNull();
+    expect(await t.query(internal.mobileSessions.sessionUser, { sessionId: session.sessionId })).toBeNull();
+  });
+
+  it("rejects replacement secrets already used by another session", async () => {
+    const { t, userId } = await signedIn();
+    await t.mutation(internal.mobileSessions.issueCode, { userId, codeHash: "tablet-code", challenge });
+    await t.mutation(internal.mobileSessions.redeemCode, { codeHash: "tablet-code", challenge, refreshTokenHash: "tablet-token", deviceId: "tablet" });
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "first-token", nextTokenHash: "tablet-token" })).toBeNull();
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "first-token", nextTokenHash: "first-token" })).toBeNull();
+    expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "first-token", nextTokenHash: "second-token" })).not.toBeNull();
+  });
+
   it("rotates a refresh token, revokes on replay, and rejects the rotated token afterward", async () => {
     const { t, session } = await signedIn();
     expect(await t.mutation(internal.mobileSessions.rotate, { tokenHash: "first-token", nextTokenHash: "second-token" })).not.toBeNull();
@@ -135,7 +181,8 @@ describe("mobile HTTP handshake", () => {
     const key = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
       publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" }, true, ["sign", "verify"]);
     const encoded = new Uint8Array(await crypto.subtle.exportKey("pkcs8", key.privateKey));
-    vi.stubEnv("JWT_PRIVATE_KEY", `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...encoded))}\n-----END PRIVATE KEY-----`);
+    const privateKey = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...encoded))}\n-----END PRIVATE KEY-----`;
+    vi.stubEnv("JWT_PRIVATE_KEY", privateKey);
     vi.stubEnv("CONVEX_SITE_URL", "https://example.convex.site");
     vi.stubEnv("SITE_URL", "https://example.com");
     try {
@@ -167,7 +214,26 @@ describe("mobile HTTP handshake", () => {
       expect(refresh.status).toBe(200);
       const rotated = await refresh.json();
       expect(rotated.refreshToken).not.toBe(credentials.refreshToken);
-      expect((await t.fetch("/api/mobile/revoke", post({ refreshToken: rotated.refreshToken }))).status).toBe(200);
+      for (const invalid of ["short", 123, rotated.refreshToken]) {
+        expect((await t.fetch("/api/mobile/refresh", post({ refreshToken: rotated.refreshToken, nextRefreshToken: invalid }))).status).toBe(400);
+      }
+      const retryable = { refreshToken: rotated.refreshToken, nextRefreshToken: `v2.${"a".repeat(64)}` };
+      vi.stubEnv("JWT_PRIVATE_KEY", "invalid-key");
+      const errorLog = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        // Rotation commits before JWT signing or response delivery can fail.
+        expect((await t.fetch("/api/mobile/refresh", post(retryable))).status).toBe(500);
+      } finally {
+        vi.stubEnv("JWT_PRIVATE_KEY", privateKey);
+        errorLog.mockRestore();
+      }
+      const recovered = await t.fetch("/api/mobile/refresh", post(retryable));
+      expect(recovered.status).toBe(200);
+      expect((await recovered.json()).refreshToken).toBe(retryable.nextRefreshToken);
+      // Dropping that response and resending the persisted request is also safe.
+      expect((await t.fetch("/api/mobile/refresh", post(retryable))).status).toBe(200);
+      expect((await t.fetch("/api/mobile/revoke", post({ refreshToken: retryable.nextRefreshToken }))).status).toBe(200);
+      expect((await t.fetch("/api/mobile/refresh", post(retryable))).status).toBe(401);
       expect(await reader.query(api.users.viewer, {})).toBeNull();
     } finally { vi.unstubAllEnvs(); }
   });

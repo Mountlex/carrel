@@ -803,7 +803,7 @@ export const addSelfHostedGitLabInstanceWithTest = action({
     url: v.string(),
     token: v.string(),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ instanceId: Id<"selfHostedGitLabInstances">; success: boolean }> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       throw new Error("Not authenticated");

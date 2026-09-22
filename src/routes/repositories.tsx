@@ -372,28 +372,6 @@ function RepositoriesPage() {
     }
   };
 
-  const handleUpdateCacheMode = async (
-    repoId: Id<"repositories">,
-    mode: "off" | "aux" | null
-  ): Promise<boolean> => {
-    try {
-      await updateRepository({ id: repoId, latexCacheMode: mode === null ? null : mode });
-      if (mode === null) {
-        showToast("Compilation cache set to default", "info");
-      } else {
-        showToast(
-          mode === "aux" ? "Compilation cache enabled" : "Compilation cache disabled",
-          "info"
-        );
-      }
-      return true;
-    } catch (error) {
-      console.error("Failed to update compilation cache:", error);
-      showError(error, "Failed to update compilation cache");
-      return false;
-    }
-  };
-
   const handleClearOverleafCredentials = () => {
     setConfirmDialog({
       isOpen: true,
@@ -512,7 +490,6 @@ function RepositoriesPage() {
       paperSyncStatus: repo.paperSyncStatus,
       papersWithErrors: repo.papersWithErrors,
       backgroundRefreshEnabled: repo.backgroundRefreshEnabled ?? null,
-      latexCacheMode: repo.latexCacheMode,
     }));
   }, [repositories]);
 
@@ -617,7 +594,6 @@ function RepositoriesPage() {
               onConfigure={() => setConfigureRepo(repo)}
               onUpdateName={handleUpdateName}
               onUpdateBackgroundRefresh={handleUpdateBackgroundRefresh}
-              onUpdateCacheMode={handleUpdateCacheMode}
             />
           ))}
         </div>

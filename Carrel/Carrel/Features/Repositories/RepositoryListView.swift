@@ -18,8 +18,6 @@ struct RepositoryListView: View {
                 RepositorySettingsView(
                     repository: repository,
                     viewModel: viewModel,
-                    userCacheMode: viewModel.userCacheMode,
-                    isCompilationCacheAllowed: viewModel.isCompilationCacheAllowed,
                     backgroundRefreshDefault: viewModel.backgroundRefreshDefault,
                     isBackgroundRefreshAllowed: viewModel.isBackgroundRefreshAllowed
                 )
@@ -30,7 +28,7 @@ struct RepositoryListView: View {
                 guard !hasLoadedAuxiliaryData else { return }
                 hasLoadedAuxiliaryData = true
                 async let notificationTask: Void = viewModel.loadNotificationPreferences()
-                async let userTask: Void = viewModel.loadUserCacheMode()
+                async let userTask: Void = viewModel.loadUserPreferences()
                 _ = await (notificationTask, userTask)
             }
             .toolbar {
@@ -187,32 +185,23 @@ struct RepositoryListView: View {
 private struct RepositorySettingsView: View {
     let repository: Repository
     let viewModel: RepositoryViewModel
-    let userCacheMode: LatexCacheMode
-    let isCompilationCacheAllowed: Bool
     let backgroundRefreshDefault: Bool
     let isBackgroundRefreshAllowed: Bool
 
     @Environment(\.dismiss) private var dismiss
-    @State private var selection: RepoCacheSelection
-    @State private var isUpdating = false
     @State private var backgroundRefreshSelection: RepoBackgroundRefreshSelection
     @State private var isUpdatingBackground = false
 
     init(
         repository: Repository,
         viewModel: RepositoryViewModel,
-        userCacheMode: LatexCacheMode,
-        isCompilationCacheAllowed: Bool,
         backgroundRefreshDefault: Bool,
         isBackgroundRefreshAllowed: Bool
     ) {
         self.repository = repository
         self.viewModel = viewModel
-        self.userCacheMode = userCacheMode
-        self.isCompilationCacheAllowed = isCompilationCacheAllowed
         self.backgroundRefreshDefault = backgroundRefreshDefault
         self.isBackgroundRefreshAllowed = isBackgroundRefreshAllowed
-        self._selection = State(initialValue: RepoCacheSelection.from(mode: repository.latexCacheMode))
         self._backgroundRefreshSelection = State(
             initialValue: RepoBackgroundRefreshSelection.from(mode: repository.backgroundRefreshEnabled)
         )
@@ -224,37 +213,6 @@ private struct RepositorySettingsView: View {
                 GlassBackdrop()
                 ScrollView {
                     VStack(spacing: 20) {
-                        GlassSection(title: "Compilation") {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Picker("Compilation cache", selection: Binding(
-                                    get: { selection },
-                                    set: { newValue in
-                                        updateSelection(newValue)
-                                    }
-                                )) {
-                                    ForEach(RepoCacheSelection.allCases) { option in
-                                        Text(option.displayName)
-                                            .tag(option)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .disabled(isUpdating)
-
-                                Text("Default uses your global setting: \(userCacheMode.displayName).")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                Text("Stores LaTeX aux/out files to speed up rebuilds for this repository.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-
-                                if !isCompilationCacheAllowed {
-                                    Text("Compilation cache is paused globally, so this repo will not use the cache until it's allowed.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
 
                         GlassSection(title: "Background Refresh") {
                             VStack(alignment: .leading, spacing: 12) {
@@ -305,32 +263,6 @@ private struct RepositorySettingsView: View {
         }
     }
 
-    private func updateSelection(_ newValue: RepoCacheSelection) {
-        guard !isUpdating else { return }
-        guard newValue != selection else { return }
-        let previous = selection
-        let requestedSelection = newValue
-        selection = newValue
-        isUpdating = true
-
-        let requestedMode: LatexCacheMode?
-        switch requestedSelection {
-        case .inherit:
-            requestedMode = nil
-        case .off:
-            requestedMode = .off
-        case .aux:
-            requestedMode = .aux
-        }
-        Task { @MainActor [requestedMode] in
-            let success = await viewModel.setCompilationCacheMode(repositoryId: repository.id, mode: requestedMode)
-            if !success {
-                selection = previous
-            }
-            isUpdating = false
-        }
-    }
-
     private func updateBackgroundRefresh(_ newValue: RepoBackgroundRefreshSelection) {
         guard !isUpdatingBackground else { return }
         guard newValue != backgroundRefreshSelection else { return }
@@ -355,30 +287,6 @@ private struct RepositorySettingsView: View {
             }
             isUpdatingBackground = false
         }
-    }
-}
-
-private enum RepoCacheSelection: String, CaseIterable, Identifiable {
-    case inherit
-    case off
-    case aux
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .inherit:
-            return "Default"
-        case .off:
-            return "Off"
-        case .aux:
-            return "On"
-        }
-    }
-
-    static func from(mode: LatexCacheMode?) -> RepoCacheSelection {
-        guard let mode else { return .inherit }
-        return mode == .aux ? .aux : .off
     }
 }
 

@@ -194,7 +194,6 @@ export const add = mutation({
       defaultBranch: args.defaultBranch || "main",
       syncStatus: "idle",
       backgroundRefreshEnabled: null,
-      latexCacheMode: null,
     });
 
     return repositoryId;
@@ -213,12 +212,8 @@ export const update = mutation({
     lastSyncedAt: v.optional(v.number()),
     lastCommitHash: v.optional(v.string()),
     backgroundRefreshEnabled: v.optional(v.union(v.boolean(), v.null())),
-    latexCacheMode: v.optional(v.union(v.literal("off"), v.literal("aux"), v.null())),
     backgroundRefreshMode: v.optional(
       v.union(v.literal("default"), v.literal("on"), v.literal("off"))
-    ),
-    latexCacheModeSetting: v.optional(
-      v.union(v.literal("default"), v.literal("off"), v.literal("aux"))
     ),
   },
   handler: async (ctx, args) => {
@@ -237,7 +232,7 @@ export const update = mutation({
       validateRepositoryNameOrThrow(args.name);
     }
 
-    const { id, backgroundRefreshMode, latexCacheModeSetting, ...updates } = args;
+    const { id, backgroundRefreshMode, ...updates } = args;
     // Filter out undefined values
     const filteredUpdates = Object.fromEntries(
       Object.entries(updates).filter(([, v]) => v !== undefined)
@@ -248,11 +243,6 @@ export const update = mutation({
         backgroundRefreshMode === "default"
           ? null
           : backgroundRefreshMode === "on";
-    }
-
-    if (latexCacheModeSetting !== undefined) {
-      filteredUpdates.latexCacheMode =
-        latexCacheModeSetting === "default" ? null : latexCacheModeSetting;
     }
 
     await ctx.db.patch(id, filteredUpdates);

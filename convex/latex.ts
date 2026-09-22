@@ -24,7 +24,6 @@ import {
   type DependencyHash,
 } from "./lib/http";
 import { FileNotFoundError } from "./lib/providers/types";
-import { resolveCacheMode } from "./lib/settings";
 import { trimCompilationLog } from "./lib/buildDiagnostics";
 
 // Helper to get authentication for any git provider
@@ -61,45 +60,6 @@ async function getAuthForProvider(
   return undefined;
 }
 
-// Helper to fetch blob hashes for dependencies
-// Uses batch fetch to optimize (single clone instead of one per file)
-async function fetchDependencyHashes(
-  ctx: ActionCtx,
-  gitUrl: string,
-  branch: string,
-  dependencies: string[],
-  userId?: Id<"users">
-): Promise<DependencyHash[]> {
-  if (dependencies.length === 0) {
-    return [];
-  }
-
-  try {
-    // Fetch all hashes in one batch call
-    const hashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
-      gitUrl,
-      filePaths: dependencies,
-      branch,
-      userId,
-    });
-
-    // Convert to array format, filtering out files that couldn't be hashed
-    const results: DependencyHash[] = [];
-    for (const dep of dependencies) {
-      const hash = hashes[dep];
-      if (hash) {
-        results.push({ path: dep, hash });
-      } else {
-        console.log(`Could not fetch hash for ${dep}`);
-      }
-    }
-    return results;
-  } catch (error) {
-    console.log(`Could not fetch dependency hashes: ${error}`);
-    return [];
-  }
-}
-
 // Compile LaTeX file using LaTeX service
 export const compileLatex = action({
   args: {
@@ -117,17 +77,10 @@ export const compileLatex = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
-    const userCacheMode = await ctx.runQuery(internal.users.getUserCacheModeInternal, { userId });
-    const userCacheAllowed = await ctx.runQuery(internal.users.getUserCacheAllowedInternal, { userId });
-    const cacheMode = resolveCacheMode({
-      userCacheMode,
-      cacheAllowed: userCacheAllowed ?? true,
-    });
     // Delegate to the internal implementation
     return await ctx.runAction(internal.latex.compileLatexInternal, {
       ...args,
       userId,
-      cacheMode,
     });
   },
 });
@@ -145,13 +98,7 @@ export const compileLatexInternal = internalAction({
     )),
     paperId: v.optional(v.id("papers")),
     userId: v.optional(v.id("users")), // Optional userId for mobile auth
-    cacheMode: v.optional(v.union(v.literal("off"), v.literal("aux"))),
-    knownDependencies: v.optional(v.array(v.string())),
-    previousDependencyPaths: v.optional(v.array(v.string())),
-    previousDependencyHashes: v.optional(v.array(v.object({
-      path: v.string(),
-      hash: v.string(),
-    }))),
+    commitHash: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     // Helper to update progress in UI
@@ -217,9 +164,7 @@ export const compileLatexInternal = internalAction({
           target: args.filePath,
           compiler: args.compiler ?? "pdflatex",
           progressCallback,
-          paperId: args.paperId,
-          cacheMode: args.cacheMode,
-          knownDependencies: args.knownDependencies,
+          commitHash: args.commitHash,
         }),
         timeout: 600000, // 10 minutes for clone + compile of large repos
         returnLastResponse: true,
@@ -282,8 +227,10 @@ export const compileLatexInternal = internalAction({
       const depsHeader = pdfResponse.headers.get("X-Dependencies");
       if (depsHeader) {
         try {
-          const parsed = JSON.parse(depsHeader) as string[];
-          finalDependencies = [...new Set(parsed)];
+          const parsed: unknown = JSON.parse(depsHeader);
+          if (Array.isArray(parsed)) {
+            finalDependencies = [...new Set(parsed.filter((path): path is string => typeof path === "string"))];
+          }
           console.log(`Detected ${finalDependencies.length} dependencies from .fls`);
         } catch {
           console.log("Failed to parse X-Dependencies header");
@@ -297,36 +244,26 @@ export const compileLatexInternal = internalAction({
       }
       finalDependencies = Array.from(new Set(finalDependencies));
 
+      let dependencyHashes: DependencyHash[] = [];
+      try {
+        const parsed: unknown = JSON.parse(pdfResponse.headers.get("X-Dependency-Hashes") ?? "[]");
+        if (Array.isArray(parsed)) {
+          dependencyHashes = parsed.filter((dep): dep is DependencyHash =>
+            dep !== null && typeof dep === "object" &&
+            typeof dep.path === "string" && typeof dep.hash === "string" &&
+            finalDependencies.includes(dep.path)
+          );
+        }
+      } catch {
+        console.log("Failed to parse X-Dependency-Hashes header");
+      }
+
       // Store PDF
       await updateProgress("Storing PDF...");
       const pdfBuffer = await pdfResponse.arrayBuffer();
 
       const blob = new Blob([pdfBuffer], { type: "application/pdf" });
       const storageId = await ctx.storage.store(blob);
-
-      // Fetch blob hashes for dependencies (for file-level change detection)
-      let dependencyHashes: DependencyHash[] = [];
-      const previousPaths = args.previousDependencyPaths ?? [];
-      const normalizedFinal = Array.from(new Set(finalDependencies)).sort();
-      const normalizedPrevious = Array.from(new Set(previousPaths)).sort();
-      const depsUnchanged = normalizedFinal.length > 0 &&
-        normalizedFinal.length === normalizedPrevious.length &&
-        normalizedFinal.every((value, index) => value === normalizedPrevious[index]);
-
-      if (depsUnchanged && args.previousDependencyHashes && args.previousDependencyHashes.length > 0) {
-        dependencyHashes = args.previousDependencyHashes;
-        console.log("Dependencies unchanged; reusing cached hashes");
-      } else if (finalDependencies.length > 0) {
-        await updateProgress("Caching dependency info...");
-        dependencyHashes = await fetchDependencyHashes(
-          ctx,
-          args.gitUrl,
-          args.branch,
-          finalDependencies,
-          args.userId
-        );
-        console.log(`Cached ${dependencyHashes.length} dependency hashes`);
-      }
 
       await updateProgress(null);
 
@@ -340,46 +277,6 @@ export const compileLatexInternal = internalAction({
       // Clear progress on any error before re-throwing
       await updateProgress(null);
       throw error;
-    }
-  },
-});
-
-// Internal action to clear LaTeX service cache for one or more papers
-export const clearLatexCacheInternal = internalAction({
-  args: {
-    paperId: v.optional(v.id("papers")),
-    paperIds: v.optional(v.array(v.id("papers"))),
-  },
-  handler: async (_ctx, args) => {
-    const latexServiceUrl = process.env.LATEX_SERVICE_URL;
-    if (!latexServiceUrl) {
-      return { skipped: true, reason: "LATEX_SERVICE_URL not configured" };
-    }
-
-    const ids = (args.paperIds && args.paperIds.length > 0)
-      ? args.paperIds
-      : (args.paperId ? [args.paperId] : []);
-
-    if (ids.length === 0) {
-      return { skipped: true, reason: "No paper IDs provided" };
-    }
-
-    try {
-      const response = await fetchWithRetry(`${latexServiceUrl}/cache/clear`, {
-        method: "POST",
-        headers: getLatexServiceHeaders(),
-        body: JSON.stringify({ paperIds: ids }),
-        timeout: 30000,
-      }, 1);
-
-      if (!response.ok) {
-        const message = await response.text();
-        return { cleared: 0, error: message || `HTTP ${response.status}` };
-      }
-
-      return { cleared: ids.length };
-    } catch (error) {
-      return { cleared: 0, error: error instanceof Error ? error.message : String(error) };
     }
   },
 });

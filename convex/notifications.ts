@@ -269,7 +269,7 @@ export const notifyBuildCompleted = internalAction({
     error: v.optional(v.string()),
     attemptId: v.optional(v.string()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ delivered: number; reason?: string }> => {
     const info = await ctx.runQuery(internal.notifications.getPaperNotificationInfoInternal, {
       paperId: args.paperId,
     });
@@ -311,7 +311,7 @@ export const notifyPaperUpdated = internalAction({
   args: {
     paperId: v.id("papers"),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ delivered: number; reason?: string }> => {
     const info = await ctx.runQuery(internal.notifications.getPaperNotificationInfoInternal, {
       paperId: args.paperId,
     });

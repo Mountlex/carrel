@@ -10,6 +10,13 @@ RUN apt-get update && apt-get install -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
+# Install the supported engine formats in the immutable toolchain. Generating
+# a missing format during a request can inherit that request's output directory,
+# leaving mktexfmt unable to find the format it just generated.
+RUN fmtutil-sys --byfmt pdflatex \
+    && fmtutil-sys --byfmt xelatex \
+    && fmtutil-sys --byfmt lualatex
+
 # Create non-root user for security
 RUN useradd -m -s /bin/bash latexuser
 

@@ -13,7 +13,6 @@ export interface Repository {
   paperSyncStatus?: "in_sync" | "needs_sync" | "never_synced";
   papersWithErrors: number;
   backgroundRefreshEnabled?: boolean | null;
-  latexCacheMode?: "off" | "aux" | null;
 }
 
 export interface GitRepo {

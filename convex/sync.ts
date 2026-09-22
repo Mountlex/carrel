@@ -1,14 +1,24 @@
 import { ConvexError, v } from "convex/values";
 import { action, mutation, internalMutation, internalQuery, internalAction } from "./_generated/server";
-import type { ActionCtx } from "./_generated/server";
-import { internal } from "./_generated/api";
+import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { auth } from "./auth";
-import { sleep, type DependencyHash } from "./lib/http";
 import { isFileNotFoundError } from "./lib/providers/types";
 import { checkUserRateLimit, type UserRateLimitAction } from "./lib/rateLimit";
-import { resolveBackgroundRefreshEnabled, resolveCacheMode } from "./lib/settings";
+import { resolveBackgroundRefreshEnabled } from "./lib/settings";
 import { normalizeRepositorySyncError, summarizeBuildError } from "./lib/syncErrors";
+
+interface SyncResult {
+  updated: boolean;
+  commitHash?: string;
+  dateIsFallback?: boolean;
+  skipped?: boolean;
+  superseded?: boolean;
+  reason?: string;
+  failed?: boolean;
+  fileNotFound?: boolean;
+  filePath?: string;
+}
 
 const MAX_STORED_SYNC_ERROR_CHARS = 25000;
 
@@ -21,62 +31,6 @@ function truncateStoredSyncError(error: string | undefined): string | undefined 
 
 // Minimum time between update notifications for the same out-of-sync paper
 const UPDATE_NOTIFICATION_COOLDOWN_MS = 30 * 60 * 1000;
-
-// Helper function to check if any dependency files have changed
-// Uses batch fetch to optimize Overleaf (single clone instead of one per file)
-// Includes retry logic to avoid unnecessary recompilation due to transient errors
-async function checkDependenciesChanged(
-  ctx: ActionCtx,
-  gitUrl: string,
-  branch: string,
-  cachedDeps: DependencyHash[],
-  userId?: Id<"users">
-): Promise<boolean> {
-  if (cachedDeps.length === 0) {
-    return false;
-  }
-
-  const MAX_RETRIES = 2;
-  let lastError: Error | null = null;
-
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    try {
-      // Fetch all file hashes in one batch call
-      const filePaths = cachedDeps.map((d) => d.path);
-      const currentHashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
-        gitUrl,
-        filePaths,
-        branch,
-        userId,
-      });
-
-      // Compare each dependency hash
-      for (const dep of cachedDeps) {
-        const currentHash = currentHashes[dep.path];
-        if (currentHash === null || currentHash === undefined) {
-          console.log(`Dependency missing or error: ${dep.path}`);
-          return true; // File missing - assume changed
-        }
-        if (currentHash !== dep.hash) {
-          console.log(`Dependency changed: ${dep.path} (${dep.hash} -> ${currentHash})`);
-          return true; // File changed
-        }
-      }
-      return false; // All dependencies unchanged
-    } catch (error) {
-      lastError = error instanceof Error ? error : new Error(String(error));
-      if (attempt < MAX_RETRIES) {
-        const backoffMs = Math.pow(2, attempt) * 1000; // 1s, 2s
-        console.log(`Dependency check failed (attempt ${attempt + 1}/${MAX_RETRIES + 1}), retrying in ${backoffMs}ms: ${lastError.message}`);
-        await sleep(backoffMs);
-      }
-    }
-  }
-
-  // All retries failed - assume dependencies changed to trigger recompilation
-  console.log(`Could not check dependencies after ${MAX_RETRIES + 1} attempts: ${lastError?.message}`);
-  return true;
-}
 
 /**
  * Calculate commit time from a commit response.
@@ -453,7 +407,7 @@ export const markRepositorySyncFailure = internalMutation({
 // (renamed from syncRepository for clearer terminology)
 export const refreshRepository = action({
   args: { repositoryId: v.id("repositories") },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<SyncResult> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       throw new Error("Not authenticated");
@@ -581,6 +535,11 @@ export const refreshRepository = action({
 
         const trackedFile = trackedFileMap.get(paper.trackedFileId);
 
+        // A manual build may already have compiled this revision before the
+        // repository refresh noticed it. Do not request the same work again.
+        if (paper.pdfFileId && paper.builtFromCommitHash === latestCommit.sha &&
+            paper.needsSync !== true && !paper.lastSyncError) continue;
+
         // If paper has never been synced, it needs sync
         if (!paper.pdfFileId || !paper.cachedCommitHash) {
           await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
@@ -655,84 +614,7 @@ export const refreshRepository = action({
         continue;
       }
 
-        // For compile source type, check if any dependency file changed
-        if (trackedFile && trackedFile.pdfSourceType === "compile") {
-          // If we have changed files list (GitHub/GitLab), do quick intersection check
-          if (changedFiles.length > 0 && paper.cachedDependencies && paper.cachedDependencies.length > 0) {
-            const hasChangedDependency = paper.cachedDependencies.some(dep => changedFilesSet.has(dep.path));
-
-            if (!hasChangedDependency) {
-              // No dependencies changed - just update commit hash
-              console.log(`No dependencies changed for paper ${paper._id}`);
-              await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                id: paper._id,
-                cachedCommitHash: latestCommit.sha,
-                repositoryId: args.repositoryId,
-                attemptId,
-              });
-              continue;
-            }
-
-            // At least one dependency changed - mark for rebuild and update lastAffectedCommit
-            console.log(`Dependencies changed for paper ${paper._id}`);
-            await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-              id: paper._id,
-              needsSync: true,
-              repositoryId: args.repositoryId,
-              attemptId,
-              lastAffectedCommitHash: latestCommit.sha,
-              lastAffectedCommitTime: commitTime,
-              lastAffectedCommitMessage: latestCommit.message,
-              lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-              cachedNotificationsEnabled,
-              cachedNotificationCooldownMs,
-            });
-            continue;
-          }
-
-          // No changed files list (Overleaf) but we have cached deps - use hash-based check
-          if (changedFiles.length === 0 && paper.cachedDependencies && paper.cachedDependencies.length > 0 && paper.pdfFileId) {
-            const dependenciesChanged = await checkDependenciesChanged(
-              ctx,
-              repository.gitUrl,
-              repository.defaultBranch,
-              paper.cachedDependencies,
-              userId
-            );
-
-            if (!dependenciesChanged) {
-              // No dependencies changed - just update commit hash
-              console.log(`Dependencies unchanged (hash check) for paper ${paper._id}`);
-              await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                id: paper._id,
-                cachedCommitHash: latestCommit.sha,
-                repositoryId: args.repositoryId,
-                attemptId,
-              });
-              continue;
-            }
-
-            // Dependencies changed - mark for rebuild and update lastAffectedCommit
-            console.log(`Dependencies changed (hash check) for paper ${paper._id}`);
-            await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-              id: paper._id,
-              needsSync: true,
-              repositoryId: args.repositoryId,
-              attemptId,
-              lastAffectedCommitHash: latestCommit.sha,
-              lastAffectedCommitTime: commitTime,
-              lastAffectedCommitMessage: latestCommit.message,
-              lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-              cachedNotificationsEnabled,
-              cachedNotificationCooldownMs,
-            });
-            continue;
-          }
-
-          // No cached deps yet - needs initial build
-        }
-
-        // Mark paper as needing sync (no dependency info available yet)
+        // A new commit requires a clean build; old input lists can omit new files.
         await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
           id: paper._id,
           needsSync: true,
@@ -1112,7 +994,7 @@ export const buildPaper = action({
     force: v.optional(v.boolean()),
     isRetry: v.optional(v.boolean()), // Internal: set when retrying after file-not-found
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<SyncResult> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       throw new Error("Not authenticated");
@@ -1146,18 +1028,6 @@ export const buildPaper = action({
     if (trackedFile.repositoryId !== repository._id || paper.repositoryId !== repository._id) {
       throw new Error("Invalid paper configuration");
     }
-
-    const userCacheMode = await ctx.runQuery(internal.users.getUserCacheModeInternal, {
-      userId: repository.userId,
-    });
-    const userCacheAllowed = await ctx.runQuery(internal.users.getUserCacheAllowedInternal, {
-      userId: repository.userId,
-    });
-    const cacheMode = resolveCacheMode({
-      repoCacheMode: repository.latexCacheMode,
-      userCacheMode: userCacheMode,
-      cacheAllowed: userCacheAllowed ?? true,
-    });
 
     // Try to acquire paper-level build lock (allows concurrent builds of different papers)
     const lockResult = await ctx.runMutation(internal.sync.tryAcquireBuildLock, {
@@ -1204,8 +1074,12 @@ export const buildPaper = action({
         return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
       }
 
-      // Check if PDF is already cached for this commit (skip if force=true)
-      if (!args.force && paper.cachedCommitHash === latestCommit.sha && paper.pdfFileId) {
+      // Avoid duplicate work for an already built commit (force always rebuilds).
+      const builtCommit = trackedFile.pdfSourceType === "compile"
+        ? paper.builtFromCommitHash
+        : paper.cachedCommitHash;
+      if (!args.force && !paper.lastSyncError && paper.needsSync !== true &&
+          builtCommit === latestCommit.sha && paper.pdfFileId) {
         // Clear needsSync flag since we're up to date, then release lock
         await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
           id: args.paperId,
@@ -1218,41 +1092,6 @@ export const buildPaper = action({
           attemptId,
         });
         return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Check if any dependency files actually changed (for compile source type)
-      // Skip this check if force=true
-      if (
-        !args.force &&
-        trackedFile.pdfSourceType === "compile" &&
-        paper.cachedDependencies &&
-        paper.cachedDependencies.length > 0 &&
-        paper.pdfFileId
-      ) {
-        const dependenciesChanged = await checkDependenciesChanged(
-          ctx,
-          repository.gitUrl,
-          repository.defaultBranch,
-          paper.cachedDependencies,
-          userId
-        );
-
-        if (!dependenciesChanged) {
-          console.log(`Dependencies unchanged for paper ${args.paperId}, skipping recompilation`);
-          // Just update the commit hash, no recompilation needed
-          await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-            id: args.paperId,
-            cachedCommitHash: latestCommit.sha,
-            buildAttemptId: attemptId,
-          });
-          // Release lock
-          await ctx.runMutation(internal.sync.releaseBuildLock, {
-            id: args.paperId,
-            status: "idle",
-            attemptId,
-          });
-          return { updated: false, commitHash: latestCommit.sha, reason: "dependencies_unchanged", dateIsFallback: latestCommit.dateIsFallback };
-        }
       }
 
       // Validate attempt before expensive compile/fetch operations
@@ -1279,10 +1118,7 @@ export const buildPaper = action({
           branch: repository.defaultBranch,
           paperId: args.paperId,
           compiler: trackedFile.compiler ?? "pdflatex",
-          cacheMode,
-          knownDependencies: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),
-          previousDependencyPaths: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),
-          previousDependencyHashes: paper.cachedDependencies,
+          commitHash: latestCommit.sha,
         });
         storageId = result.storageId;
         fileSize = result.size;
@@ -1372,7 +1208,7 @@ export const buildPaper = action({
           });
 
           // Recursive call with retry flag to prevent infinite retries
-          return ctx.runAction(internal.sync.buildPaper, {
+          return ctx.runAction(api.sync.buildPaper, {
             paperId: args.paperId,
             force: args.force,
             isRetry: true,
@@ -1423,7 +1259,7 @@ export const buildPaperForMobile = internalAction({
     userId: v.string(),
     force: v.optional(v.boolean()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<SyncResult> => {
     const paperId = args.paperId as Id<"papers">;
     const userId = args.userId as Id<"users">;
 
@@ -1452,18 +1288,6 @@ export const buildPaperForMobile = internalAction({
 
     const trackedFile = await ctx.runQuery(internal.git.getTrackedFile, { id: paper.trackedFileId });
     if (!trackedFile) throw new Error("Tracked file not found");
-
-    const userCacheMode = await ctx.runQuery(internal.users.getUserCacheModeInternal, {
-      userId,
-    });
-    const userCacheAllowed = await ctx.runQuery(internal.users.getUserCacheAllowedInternal, {
-      userId,
-    });
-    const cacheMode = resolveCacheMode({
-      repoCacheMode: repository.latexCacheMode,
-      userCacheMode: userCacheMode,
-      cacheAllowed: userCacheAllowed ?? true,
-    });
 
     // Try to acquire build lock
     const lockResult = await ctx.runMutation(internal.sync.tryAcquireBuildLock, {
@@ -1500,8 +1324,12 @@ export const buildPaperForMobile = internalAction({
         });
       }
 
-      // Check if PDF is already cached for this commit (skip if force=true)
-      if (!args.force && paper.cachedCommitHash === latestCommit.sha && paper.pdfFileId) {
+      // Avoid duplicate work for an already built commit (force always rebuilds).
+      const builtCommit = trackedFile.pdfSourceType === "compile"
+        ? paper.builtFromCommitHash
+        : paper.cachedCommitHash;
+      if (!args.force && !paper.lastSyncError && paper.needsSync !== true &&
+          builtCommit === latestCommit.sha && paper.pdfFileId) {
         await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
           id: paperId,
           cachedCommitHash: latestCommit.sha,
@@ -1528,10 +1356,7 @@ export const buildPaperForMobile = internalAction({
           paperId: paperId,
           userId, // Pass userId for mobile auth
           compiler: trackedFile.compiler ?? "pdflatex",
-          cacheMode,
-          knownDependencies: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),
-          previousDependencyPaths: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),
-          previousDependencyHashes: paper.cachedDependencies,
+          commitHash: latestCommit.sha,
         });
         storageId = result.storageId;
         fileSize = result.size;
@@ -1647,7 +1472,7 @@ export const listBackgroundRefreshRepositories = internalQuery({
 // Used by refreshAllRepositories for batch operations
 export const refreshRepositoryInternal = internalAction({
   args: { repositoryId: v.id("repositories"), userId: v.id("users") },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<SyncResult> => {
     const repository = await ctx.runQuery(internal.git.getRepository, {
       id: args.repositoryId,
     });
@@ -1761,6 +1586,11 @@ export const refreshRepositoryInternal = internalAction({
 
         const trackedFile = trackedFileMap.get(paper.trackedFileId);
 
+        // A manual build may already have compiled this revision before the
+        // repository refresh noticed it. Do not request the same work again.
+        if (paper.pdfFileId && paper.builtFromCommitHash === latestCommit.sha &&
+            paper.needsSync !== true && !paper.lastSyncError) continue;
+
         // If paper has never been synced, it needs sync
         if (!paper.pdfFileId || !paper.cachedCommitHash) {
           await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
@@ -1835,96 +1665,7 @@ export const refreshRepositoryInternal = internalAction({
           continue;
         }
 
-        // For compile source type, check if any dependency file changed
-        if (trackedFile && trackedFile.pdfSourceType === "compile") {
-          // If we have changed files list (GitHub/GitLab), do quick intersection check
-          if (changedFiles.length > 0 && paper.cachedDependencies && paper.cachedDependencies.length > 0) {
-            const hasChangedDependency = paper.cachedDependencies.some(dep => changedFilesSet.has(dep.path));
-
-            if (!hasChangedDependency) {
-              // No dependencies changed - just update commit hash
-              console.log(`No dependencies changed for paper ${paper._id}`);
-              await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                id: paper._id,
-                cachedCommitHash: latestCommit.sha,
-                repositoryId: args.repositoryId,
-                attemptId,
-              });
-              continue;
-            }
-
-            // At least one dependency changed - mark for rebuild and update lastAffectedCommit
-            console.log(`Dependencies changed for paper ${paper._id}`);
-            await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-              id: paper._id,
-              needsSync: true,
-              repositoryId: args.repositoryId,
-              attemptId,
-              lastAffectedCommitHash: latestCommit.sha,
-              lastAffectedCommitTime: commitTime,
-              lastAffectedCommitMessage: latestCommit.message,
-              lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-              cachedNotificationsEnabled,
-              cachedNotificationCooldownMs,
-            });
-            continue;
-          }
-
-          // Fall back to hash checking for Overleaf or when no cached dependencies
-          if (paper.cachedDependencies && paper.cachedDependencies.length > 0) {
-            const depsChanged = await checkDependenciesChanged(
-              ctx,
-              repository.gitUrl,
-              repository.defaultBranch,
-              paper.cachedDependencies,
-              args.userId
-            );
-
-            if (!depsChanged) {
-              console.log(`Dependencies unchanged for paper ${paper._id} (hash check)`);
-              await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                id: paper._id,
-                cachedCommitHash: latestCommit.sha,
-                repositoryId: args.repositoryId,
-                attemptId,
-              });
-              continue;
-            }
-
-            // Dependencies changed - mark for rebuild
-            console.log(`Dependencies changed for paper ${paper._id} (hash check)`);
-            await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-              id: paper._id,
-              needsSync: true,
-              repositoryId: args.repositoryId,
-              attemptId,
-              lastAffectedCommitHash: latestCommit.sha,
-              lastAffectedCommitTime: commitTime,
-              lastAffectedCommitMessage: latestCommit.message,
-              lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-              cachedNotificationsEnabled,
-              cachedNotificationCooldownMs,
-            });
-            continue;
-          }
-
-          // No cached dependencies - needs full rebuild
-          await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-            id: paper._id,
-            needsSync: true,
-            repositoryId: args.repositoryId,
-            attemptId,
-            lastAffectedCommitHash: latestCommit.sha,
-            lastAffectedCommitTime: commitTime,
-            lastAffectedCommitMessage: latestCommit.message,
-            lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-            cachedNotificationsEnabled,
-            cachedNotificationCooldownMs,
-          });
-          continue;
-        }
-
-        // For artifact/release source types or unknown, mark as needing sync
+        // A new commit requires a clean build, including newly introduced inputs.
         await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
           id: paper._id,
           needsSync: true,
@@ -1983,7 +1724,7 @@ const BACKGROUND_MIN_SYNC_INTERVAL = 780000;
 // Does auth and rate limit check once, then processes all repos in parallel
 export const refreshAllRepositories = action({
   args: { force: v.optional(v.boolean()) },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ total: number; checked?: number; updated: number; failed: number; skipped: number; datesFallback?: number }> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       throw new Error("Not authenticated");
@@ -2067,7 +1808,7 @@ export const refreshAllRepositoriesForMobile = internalAction({
     userId: v.id("users"),
     force: v.optional(v.boolean()),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ checked: number; updated: number; failed: number }> => {
     // Fetch all repositories at once
     const repositories = await ctx.runQuery(internal.sync.getUserRepositories, { userId: args.userId });
 
@@ -2124,7 +1865,7 @@ export const backgroundRefreshForUser = internalAction({
   args: {
     userId: v.id("users"),
   },
-  handler: async (ctx, args) => {
+  handler: async (ctx, args): Promise<{ userId: Id<"users">; checked: number; updated: number; failed: number; skipped: number; rateLimited: boolean }> => {
     const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
       userId: args.userId,
     });
@@ -2233,7 +1974,7 @@ export const backgroundRefreshForUser = internalAction({
 
 export const backgroundRefreshTick = internalAction({
   args: {},
-  handler: async (ctx) => {
+  handler: async (ctx): Promise<{ usersScheduled: number; repositories: number }> => {
     const repositories = await ctx.runQuery(internal.sync.listBackgroundRefreshRepositories, {});
 
     if (repositories.length === 0) {

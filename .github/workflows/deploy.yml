@@ -66,7 +66,8 @@ jobs:
         run: bun install --frozen-lockfile
 
       - name: Deploy Convex
-        run: bunx convex deploy
+        # The required check job runs the repository's TypeScript regression gate.
+        run: bunx convex deploy --typecheck disable
         env:
           CONVEX_DEPLOY_KEY: ${{ secrets.CONVEX_DEPLOY_KEY }}
 

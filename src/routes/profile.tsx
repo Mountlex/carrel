@@ -29,8 +29,6 @@ function ProfilePage() {
   } = useUser();
 
   const updateProfile = useMutation(api.users.updateProfile);
-  const updateLatexCacheMode = useMutation(api.users.updateLatexCacheMode);
-  const updateLatexCacheAllowed = useMutation(api.users.updateLatexCacheAllowed);
   const updateBackgroundRefreshDefault = useMutation(api.users.updateBackgroundRefreshDefault);
   const notificationPreferences = useQuery(api.notifications.getNotificationPreferences);
   const updateNotificationPreferences = useMutation(api.notifications.updateNotificationPreferences);
@@ -48,15 +46,6 @@ function ProfilePage() {
   const [nameError, setNameError] = useState<string | null>(null);
   const [nameSuccess, setNameSuccess] = useState(false);
 
-  // Compilation cache setting
-  const [cacheMode, setCacheMode] = useState<"off" | "aux">(user?.latexCacheMode ?? "aux");
-  const [cacheModeLoading, setCacheModeLoading] = useState(false);
-  const [cacheModeError, setCacheModeError] = useState<string | null>(null);
-  const [cacheAllowed, setCacheAllowed] = useState<boolean>(
-    user?.latexCacheAllowed ?? true
-  );
-  const [cacheAllowedLoading, setCacheAllowedLoading] = useState(false);
-  const [cacheAllowedError, setCacheAllowedError] = useState<string | null>(null);
   const [backgroundSync, setBackgroundSync] = useState<boolean>(
     notificationPreferences?.backgroundSync ?? true
   );
@@ -95,14 +84,6 @@ function ProfilePage() {
   const [showDisconnectGitHub, setShowDisconnectGitHub] = useState(false);
   const [showDisconnectGitLab, setShowDisconnectGitLab] = useState(false);
   const [showDisconnectOverleaf, setShowDisconnectOverleaf] = useState(false);
-
-  useEffect(() => {
-    setCacheMode(user?.latexCacheMode ?? "aux");
-  }, [user?.latexCacheMode]);
-
-  useEffect(() => {
-    setCacheAllowed(user?.latexCacheAllowed ?? true);
-  }, [user?.latexCacheAllowed]);
 
   useEffect(() => {
     setBackgroundRefreshDefault(user?.backgroundRefreshDefault ?? true);
@@ -210,36 +191,6 @@ function ProfilePage() {
     }
   };
 
-  const handleCacheModeChange = async (mode: "off" | "aux") => {
-    setCacheMode(mode);
-    setCacheModeLoading(true);
-    setCacheModeError(null);
-    try {
-      await updateLatexCacheMode({ latexCacheMode: mode });
-    } catch (error) {
-      console.error("Failed to update compilation cache:", error);
-      setCacheModeError("Failed to update compilation cache");
-      setCacheMode(user?.latexCacheMode ?? "aux");
-    } finally {
-      setCacheModeLoading(false);
-    }
-  };
-
-  const handleCacheAllowedChange = async (enabled: boolean) => {
-    setCacheAllowed(enabled);
-    setCacheAllowedLoading(true);
-    setCacheAllowedError(null);
-    try {
-      await updateLatexCacheAllowed({ latexCacheAllowed: enabled });
-    } catch (error) {
-      console.error("Failed to update compilation cache setting:", error);
-      setCacheAllowedError("Failed to update compilation cache setting");
-      setCacheAllowed(user?.latexCacheAllowed ?? true);
-    } finally {
-      setCacheAllowedLoading(false);
-    }
-  };
-
   const handleBackgroundSyncChange = async (enabled: boolean) => {
     if (!notificationPreferences) return;
     setBackgroundSync(enabled);
@@ -340,45 +291,6 @@ function ProfilePage() {
           <div className="flex items-center justify-between">
             <span className="text-gray-900 dark:text-gray-100">{user?.email}</span>
           </div>
-        </div>
-
-        {/* Compilation Cache */}
-        <div className="mb-6">
-          <label className="block text-sm font-normal text-gray-700 mb-2 dark:text-gray-300">Compilation cache</label>
-          <div className="flex flex-col gap-3">
-            <label className="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-              <input
-                type="checkbox"
-                checked={cacheAllowed}
-                onChange={(e) => handleCacheAllowedChange(e.target.checked)}
-                disabled={cacheAllowedLoading}
-                className="h-4 w-4 rounded border-gray-300 text-gray-900 focus:ring-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100 dark:focus:ring-gray-100"
-              />
-              <span>Allow compilation cache</span>
-            </label>
-            {cacheAllowedLoading && (
-              <span className="text-sm text-gray-500 dark:text-gray-400">Saving...</span>
-            )}
-
-            <label className="inline-flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-              <input
-                type="checkbox"
-                checked={cacheMode === "aux"}
-                onChange={(e) => handleCacheModeChange(e.target.checked ? "aux" : "off")}
-                disabled={cacheModeLoading}
-                className="h-4 w-4 rounded border-gray-300 text-gray-900 focus:ring-gray-900 dark:border-gray-700 dark:bg-gray-800 dark:text-gray-100 dark:focus:ring-gray-100"
-              />
-              <span>Default for repositories</span>
-            </label>
-            {cacheModeLoading && (
-              <span className="text-sm text-gray-500 dark:text-gray-400">Saving...</span>
-            )}
-          </div>
-          <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            Allow compilation cache pauses or resumes all cache usage. The default applies to repositories set to use it.
-          </p>
-          {cacheAllowedError && <p className="mt-2 text-sm text-danger-600">{cacheAllowedError}</p>}
-          {cacheModeError && <p className="mt-2 text-sm text-danger-600">{cacheModeError}</p>}
         </div>
 
         {/* Background Refresh */}

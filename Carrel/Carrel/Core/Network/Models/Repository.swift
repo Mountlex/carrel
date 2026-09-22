@@ -12,7 +12,6 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
     let lastCommitTime: Date?
     let lastCommitAuthor: String?
     let backgroundRefreshEnabled: Bool?
-    let latexCacheMode: LatexCacheMode?
     // Enriched fields from backend query
     let paperSyncStatus: PaperSyncStatus
     let paperCount: Int
@@ -24,7 +23,6 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         case lastSyncedAt, lastCommitHash, lastCommitTime, lastCommitAuthor
         case paperSyncStatus, paperCount, papersWithErrors
         case backgroundRefreshEnabled
-        case latexCacheMode
     }
 
     init(
@@ -39,7 +37,6 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         lastCommitTime: Date?,
         lastCommitAuthor: String?,
         backgroundRefreshEnabled: Bool?,
-        latexCacheMode: LatexCacheMode?,
         paperSyncStatus: PaperSyncStatus,
         paperCount: Int,
         papersWithErrors: Int
@@ -55,7 +52,6 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         self.lastCommitTime = lastCommitTime
         self.lastCommitAuthor = lastCommitAuthor
         self.backgroundRefreshEnabled = backgroundRefreshEnabled
-        self.latexCacheMode = latexCacheMode
         self.paperSyncStatus = paperSyncStatus
         self.paperCount = paperCount
         self.papersWithErrors = papersWithErrors
@@ -95,7 +91,6 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
             forKey: .backgroundRefreshEnabled
         )
 
-        latexCacheMode = try container.decodeIfPresent(LatexCacheMode.self, forKey: .latexCacheMode)
     }
 }
 
@@ -113,32 +108,12 @@ extension Repository {
             lastCommitTime: lastCommitTime,
             lastCommitAuthor: lastCommitAuthor,
             backgroundRefreshEnabled: backgroundRefreshEnabled,
-            latexCacheMode: latexCacheMode,
             paperSyncStatus: paperSyncStatus,
             paperCount: paperCount,
             papersWithErrors: papersWithErrors
         )
     }
 
-    func with(latexCacheMode: LatexCacheMode?) -> Repository {
-        Repository(
-            id: id,
-            name: name,
-            gitUrl: gitUrl,
-            provider: provider,
-            defaultBranch: defaultBranch,
-            syncStatus: syncStatus,
-            lastSyncedAt: lastSyncedAt,
-            lastCommitHash: lastCommitHash,
-            lastCommitTime: lastCommitTime,
-            lastCommitAuthor: lastCommitAuthor,
-            backgroundRefreshEnabled: backgroundRefreshEnabled,
-            latexCacheMode: latexCacheMode,
-            paperSyncStatus: paperSyncStatus,
-            paperCount: paperCount,
-            papersWithErrors: papersWithErrors
-        )
-    }
 }
 
 nonisolated enum RepositoryProvider: String, Codable, Sendable {
@@ -187,31 +162,6 @@ nonisolated enum PaperSyncStatus: String, Codable, Sendable {
         case .inSync: return "Up to date"
         case .needsSync: return "Outdated"
         case .neverSynced: return "Not synced"
-        }
-    }
-}
-
-nonisolated enum LatexCacheMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case off
-    case aux
-
-    var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .off:
-            return "Off"
-        case .aux:
-            return "On"
-        }
-    }
-
-    var descriptionText: String {
-        switch self {
-        case .off:
-            return "No compilation cache."
-        case .aux:
-            return "Store LaTeX aux/out files to speed up rebuilds."
         }
     }
 }

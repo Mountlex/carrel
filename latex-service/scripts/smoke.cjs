@@ -9,6 +9,13 @@ const path = require('node:path');
 const net = require('node:net');
 
 async function main() {
+  // Run as the production user: a fresh container must already have readable
+  // formats, without relying on initialization during a customer compilation.
+  for (const [engine, format] of [['pdftex', 'pdflatex'], ['xetex', 'xelatex'], ['luahbtex', 'lualatex']]) {
+    const formatPath = execFileSync('kpsewhich', [`--engine=${engine}`, '--format=fmt', `${format}.fmt`], { encoding: 'utf8' }).trim();
+    assert.ok(formatPath, `Missing prebuilt format: ${format}`);
+    await fs.access(formatPath);
+  }
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'carrel-image-smoke-')));
   const repo = path.join(root, 'source');
   const bin = path.join(root, 'bin');
@@ -22,7 +29,7 @@ async function main() {
   await new Promise(resolve => listener.close(resolve));
   const env = { ...process.env, PORT: String(port), WORK_DIR: path.join(root, 'work'),
     PATH: `${bin}${path.delimiter}${process.env.PATH}`, NODE_ENV: 'production',
-    LATEX_SERVICE_API_KEY: 'local-smoke-key', LATEX_CACHE_ALLOWED: 'aux', LATEX_PERSIST_WORKDIR: 'on' };
+    LATEX_SERVICE_API_KEY: 'local-smoke-key' };
   await fs.writeFile(path.join(bin, 'git'), `#!${process.execPath}\nconst {spawnSync}=require('node:child_process');
 const args=process.argv.slice(2).map(a=>a==='https://example.com/smoke.git'?${JSON.stringify(repo)}:a);
 const result=spawnSync(${JSON.stringify(git)},args,{stdio:'inherit'});process.exit(result.status??1);\n`, { mode: 0o755 });
@@ -57,32 +64,33 @@ const result=spawnSync(${JSON.stringify(git)},args,{stdio:'inherit'});process.ex
         body: JSON.stringify(body), signal: AbortSignal.timeout(570000),
       });
       const buffer = Buffer.from(await res.arrayBuffer());
+      if (res.status !== 200) console.error(buffer.toString());
       assert.equal(res.status, 200, `${endpoint}: ${buffer.toString().slice(-3000)}`);
       return { buffer, dependencies: JSON.parse(res.headers.get('X-Dependencies') || '[]') };
     };
-    const compile = async (compiler, knownDependencies) => {
+    const compile = async (compiler, commitHash) => {
       const result = await request('/compile-from-git', {
         gitUrl: 'https://example.com/smoke.git', branch: 'main', target: 'main.tex', compiler,
-        paperId: `image-smoke-${compiler}`, cacheMode: 'aux', knownDependencies,
+        commitHash,
       });
       assert.equal(result.buffer.subarray(0, 5).toString(), '%PDF-');
       return result;
     };
-    const initial = await compile('pdflatex', ['main.tex']);
-    // Reorganize the paper after dependency caching: exceed the old five-input
-    // limit, with a bibliography that must also survive a cold/full checkout.
+    const originalCommit = gitCommand(['rev-parse', 'HEAD']).toString().trim();
+    await compile('pdflatex', originalCommit);
+    // Add inputs and a bibliography after the first build. Every build must
+    // discover these from its own complete checkout.
     await fs.writeFile(path.join(repo, 'main.tex'), '\\documentclass{article}\n\\begin{document}\n' +
       Array.from({ length: 7 }, (_, i) => `\\input{section${i}.tex}`).join('\n') +
       '\nA citation~\\cite{smoke}.\\bibliographystyle{plain}\\bibliography{references}\n\\end{document}\n');
     for (let i = 0; i < 7; i++) await fs.writeFile(path.join(repo, `section${i}.tex`), `New section ${i}.\n`);
     await fs.writeFile(path.join(repo, 'references.bib'), '@book{smoke,author={Smoke Author},title={Verified Bibliography},year={2026},publisher={Test}}\n');
     commit();
-    const updated = await compile('pdflatex', initial.dependencies);
-    assert.match(logs, /Sparse recovery incomplete; checking out the full repository/);
+    const updated = await compile('pdflatex');
     for (let i = 0; i < 7; i++) assert.ok(updated.dependencies.includes(`section${i}.tex`), `Missing dependency section${i}`);
     assert.ok(updated.dependencies.includes('references.bib'), 'Bibliography missing from dependency list');
     for (const compiler of ['pdflatex', 'xelatex', 'lualatex']) {
-      const { buffer } = await compile(compiler, updated.dependencies);
+      const { buffer } = await compile(compiler);
       const pdfPath = path.join(root, `${compiler}.pdf`);
       await fs.writeFile(pdfPath, buffer);
       const text = execFileSync('pdftotext', [pdfPath, '-'], { encoding: 'utf8' });
@@ -92,6 +100,27 @@ const result=spawnSync(${JSON.stringify(git)},args,{stdio:'inherit'});process.ex
       assert.equal(thumbnail.buffer.subarray(1, 4).toString(), 'PNG');
       console.log(`Verified ${compiler}: updated inputs, bibliography, PDF text, thumbnail`);
     }
+    // Verify a commit captured before a branch update still builds its own text.
+    const pinned = await compile('pdflatex', originalCommit);
+    const pinnedPath = path.join(root, 'pinned.pdf');
+    await fs.writeFile(pinnedPath, pinned.buffer);
+    const pinnedText = execFileSync('pdftotext', [pinnedPath, '-'], { encoding: 'utf8' });
+    assert.match(pinnedText, /Original content/);
+    assert.doesNotMatch(pinnedText, /New section/);
+    // Nested main files and relative bibliography paths must work with an
+    // output directory outside the checkout.
+    await fs.mkdir(path.join(repo, 'paper'));
+    await fs.rename(path.join(repo, 'main.tex'), path.join(repo, 'paper', 'main.tex'));
+    for (let i = 0; i < 7; i++) await fs.rename(path.join(repo, `section${i}.tex`), path.join(repo, 'paper', `section${i}.tex`));
+    await fs.rename(path.join(repo, 'references.bib'), path.join(repo, 'paper', 'references.bib'));
+    commit();
+    const nested = await request('/compile-from-git', {
+      gitUrl: 'https://example.com/smoke.git', branch: 'main', target: 'paper/main.tex',
+    });
+    assert.ok(nested.dependencies.includes('paper/references.bib'));
+    const nestedPath = path.join(root, 'nested.pdf');
+    await fs.writeFile(nestedPath, nested.buffer);
+    assert.match(execFileSync('pdftotext', [nestedPath, '-'], { encoding: 'utf8' }), /Verified Bibliography/);
     const health = await fetch(`http://127.0.0.1:${port}/health`).then(res => res.json());
     assert.equal(health.status, 'ok');
     assert.equal(health.queue.running, 0);

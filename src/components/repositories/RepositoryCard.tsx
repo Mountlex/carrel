@@ -12,7 +12,6 @@ interface RepositoryCardProps {
   onConfigure: (repo: Repository) => void;
   onUpdateName: (repoId: Id<"repositories">, name: string) => Promise<void>;
   onUpdateBackgroundRefresh: (repoId: Id<"repositories">, mode: boolean | null) => Promise<boolean>;
-  onUpdateCacheMode: (repoId: Id<"repositories">, mode: "off" | "aux" | null) => Promise<boolean>;
 }
 
 function formatProviderName(provider: string): string {
@@ -76,18 +75,13 @@ export function RepositoryCard({
   onConfigure,
   onUpdateName,
   onUpdateBackgroundRefresh,
-  onUpdateCacheMode,
 }: RepositoryCardProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState(repo.name);
   const [showSettings, setShowSettings] = useState(false);
   const [isUpdatingBackground, setIsUpdatingBackground] = useState(false);
-  const [isUpdatingCache, setIsUpdatingCache] = useState(false);
   const [backgroundRefreshMode, setBackgroundRefreshMode] = useState<boolean | null>(
     repo.backgroundRefreshEnabled ?? null
-  );
-  const [cacheMode, setCacheMode] = useState<"off" | "aux" | null>(
-    repo.latexCacheMode ?? null
   );
   const lastCheckedLabel = repo.lastSyncedAt
     ? formatDateTime(repo.lastSyncedAt)
@@ -97,8 +91,7 @@ export function RepositoryCard({
 
   useEffect(() => {
     setBackgroundRefreshMode(repo.backgroundRefreshEnabled ?? null);
-    setCacheMode(repo.latexCacheMode ?? null);
-  }, [repo.backgroundRefreshEnabled, repo.latexCacheMode]);
+  }, [repo.backgroundRefreshEnabled]);
 
   const handleSave = async () => {
     if (!editName.trim()) return;
@@ -123,21 +116,6 @@ export function RepositoryCard({
       }
     } finally {
       setIsUpdatingBackground(false);
-    }
-  };
-
-  const handleCacheModeChange = async (nextValue: "off" | "aux" | null) => {
-    if (isUpdatingCache) return;
-    const previous = cacheMode;
-    setCacheMode(nextValue);
-    setIsUpdatingCache(true);
-    try {
-      const succeeded = await onUpdateCacheMode(repo._id, nextValue);
-      if (!succeeded) {
-        setCacheMode(previous);
-      }
-    } finally {
-      setIsUpdatingCache(false);
     }
   };
 
@@ -326,22 +304,6 @@ export function RepositoryCard({
               </select>
             </label>
 
-            <label className="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
-              <span>Compilation cache</span>
-              <select
-                value={cacheMode ?? "inherit"}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  handleCacheModeChange(value === "inherit" ? null : (value as "off" | "aux"));
-                }}
-                disabled={isUpdatingCache}
-                className="rounded-md border border-gray-200/60 bg-white px-2 py-1 text-xs text-gray-700 focus:border-primary-500 focus:outline-none dark:border-gray-700/60 dark:bg-gray-800 dark:text-gray-200"
-              >
-                <option value="inherit">Default</option>
-                <option value="off">Off</option>
-                <option value="aux">On (Aux)</option>
-              </select>
-            </label>
           </div>
         </div>
       )}

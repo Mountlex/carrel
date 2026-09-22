@@ -24,19 +24,12 @@ final class RepositoryViewModel: SubscribableViewModel {
     var toastMessage: ToastMessage?
 
     private var reposUpdatingBackgroundRefresh: Set<String> = []
-    private var reposUpdatingCacheMode: Set<String> = []
 
     /// Whether background refresh is allowed (master pause)
     private(set) var isBackgroundRefreshAllowed = true
 
     /// Default background refresh setting for repo default
     private(set) var backgroundRefreshDefault = true
-
-    /// Global compilation cache preference (from user settings)
-    private(set) var userCacheMode: LatexCacheMode = .aux
-    private(set) var isCompilationCacheAllowed = true
-
-
 
     // MARK: - SubscribableViewModel
 
@@ -55,8 +48,6 @@ final class RepositoryViewModel: SubscribableViewModel {
         print("RepositoryViewModel: Got user ID: \(user.id)")
         #endif
         userId = user.id
-        userCacheMode = user.latexCacheMode ?? .aux
-        isCompilationCacheAllowed = user.latexCacheAllowed ?? true
         backgroundRefreshDefault = user.backgroundRefreshDefault ?? true
     }
 
@@ -179,29 +170,6 @@ final class RepositoryViewModel: SubscribableViewModel {
         }
     }
 
-    /// Update compilation cache mode for a repository (nil = default)
-    func setCompilationCacheMode(repositoryId: String, mode: LatexCacheMode?) async -> Bool {
-        let repoId = repositoryId
-        if reposUpdatingCacheMode.contains(repoId) { return true }
-        reposUpdatingCacheMode.insert(repoId)
-        defer { reposUpdatingCacheMode.remove(repoId) }
-        do {
-            try await ConvexService.shared.setRepositoryLatexCacheMode(
-                repositoryId: repoId,
-                mode: mode
-            )
-            if let index = repositories.firstIndex(where: { $0.id == repoId }) {
-                var updated = repositories
-                updated[index] = updated[index].with(latexCacheMode: mode)
-                repositories = updated
-            }
-            return true
-        } catch {
-            toastMessage = ToastMessage(text: "Failed to update compilation cache", type: .error)
-            return false
-        }
-    }
-
     func loadNotificationPreferences() async {
         do {
             let preferences = try await ConvexService.shared.getNotificationPreferences()
@@ -213,15 +181,13 @@ final class RepositoryViewModel: SubscribableViewModel {
         }
     }
 
-    func loadUserCacheMode() async {
+    func loadUserPreferences() async {
         do {
             let user = try await ConvexService.shared.getViewer()
-            userCacheMode = user?.latexCacheMode ?? .aux
-            isCompilationCacheAllowed = user?.latexCacheAllowed ?? true
             backgroundRefreshDefault = user?.backgroundRefreshDefault ?? true
         } catch {
             #if DEBUG
-            print("RepositoryViewModel: Failed to load user cache mode: \(error)")
+            print("RepositoryViewModel: Failed to load user preferences: \(error)")
             #endif
         }
     }

@@ -177,8 +177,6 @@ export const viewer = query({
       image: user.image,
       email: user.email,
       emailVerificationTime: user.emailVerificationTime,
-      latexCacheMode: user.latexCacheMode ?? "aux",
-      latexCacheAllowed: user.latexCacheAllowed ?? true,
       backgroundRefreshDefault: user.backgroundRefreshDefault ?? true,
       // Boolean flags for credential presence (no actual tokens)
       hasOverleafCredentials: !!(user.overleafEmail && user.overleafToken),
@@ -230,34 +228,6 @@ export const updateProfile = mutation({
       await ctx.db.patch(userId, updates);
     }
 
-    return { success: true };
-  },
-});
-
-// Update LaTeX compilation cache preference (global default)
-export const updateLatexCacheMode = mutation({
-  args: {
-    latexCacheMode: v.union(v.literal("off"), v.literal("aux")),
-  },
-  handler: async (ctx, args) => {
-    const userId = await requireUserId(ctx);
-    await ctx.db.patch(userId, {
-      latexCacheMode: args.latexCacheMode,
-    });
-    return { success: true };
-  },
-});
-
-// Update whether compilation cache is allowed (master pause)
-export const updateLatexCacheAllowed = mutation({
-  args: {
-    latexCacheAllowed: v.boolean(),
-  },
-  handler: async (ctx, args) => {
-    const userId = await requireUserId(ctx);
-    await ctx.db.patch(userId, {
-      latexCacheAllowed: args.latexCacheAllowed,
-    });
     return { success: true };
   },
 });
@@ -318,24 +288,6 @@ export const getUserEmailInternal = internalQuery({
   handler: async (ctx, args) => {
     const user = await ctx.db.get(args.userId);
     return user?.email;
-  },
-});
-
-// Internal query to get user's LaTeX cache preference
-export const getUserCacheModeInternal = internalQuery({
-  args: { userId: v.id("users") },
-  handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
-    return user?.latexCacheMode ?? "aux";
-  },
-});
-
-// Internal query to get whether compilation cache is allowed
-export const getUserCacheAllowedInternal = internalQuery({
-  args: { userId: v.id("users") },
-  handler: async (ctx, args) => {
-    const user = await ctx.db.get(args.userId);
-    return user?.latexCacheAllowed ?? true;
   },
 });
 

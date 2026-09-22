@@ -50,10 +50,6 @@ struct SettingsView: View {
                     backgroundRefreshSectionContent(viewModel: viewModel)
                 }
 
-                GlassSection(title: "Compilation") {
-                    compilationSectionContent(viewModel: viewModel)
-                }
-
                 GlassSection(title: "Storage") {
                     storageSectionContent()
                 }
@@ -116,44 +112,6 @@ struct SettingsView: View {
         } message: {
             Text(viewModel.error ?? "Unknown error")
         }
-    }
-
-    @ViewBuilder
-    private func compilationSectionContent(viewModel: SettingsViewModel) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Toggle(
-                "Allow compilation cache",
-                isOn: Binding(
-                    get: { viewModel.latexCacheAllowed },
-                    set: { isOn in
-                        viewModel.latexCacheAllowed = isOn
-                        Task { await viewModel.updateLatexCacheAllowed() }
-                    }
-                )
-            )
-            .disabled(viewModel.isLatexCacheAllowedUpdating)
-
-            Divider()
-
-            Toggle(
-                "Default for repositories",
-                isOn: Binding(
-                    get: { viewModel.latexCacheMode == .aux },
-                    set: { isOn in
-                        viewModel.latexCacheMode = isOn ? .aux : .off
-                        Task { await viewModel.updateLatexCacheMode() }
-                    }
-                )
-            )
-            .disabled(viewModel.isLatexCacheUpdating)
-
-            Divider()
-
-            Text("Allow compilation cache pauses or resumes all cache use. The default applies to repositories set to use it.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .tint(GlassTheme.accent)
     }
 
     @ViewBuilder

@@ -265,22 +265,6 @@ final class ConvexService: ObservableObject {
         )
     }
 
-    /// Update global LaTeX compilation cache preference
-    func updateLatexCacheMode(_ mode: LatexCacheMode) async throws {
-        let _: EmptyResult? = try await client.mutation(
-            "users:updateLatexCacheMode",
-            with: ["latexCacheMode": mode.rawValue]
-        )
-    }
-
-    /// Update whether compilation cache is allowed (master pause)
-    func updateLatexCacheAllowed(_ allowed: Bool) async throws {
-        let _: EmptyResult? = try await client.mutation(
-            "users:updateLatexCacheAllowed",
-            with: ["latexCacheAllowed": allowed]
-        )
-    }
-
     /// Update background refresh default (used for repo inherit)
     func updateBackgroundRefreshDefault(_ enabled: Bool) async throws {
         let _: EmptyResult? = try await client.mutation(
@@ -385,36 +369,6 @@ final class ConvexService: ObservableObject {
         }
     }
 
-    /// Update LaTeX cache mode for a repository (nil = default)
-    func setRepositoryLatexCacheMode(repositoryId: String, mode: LatexCacheMode?) async throws {
-        let modeSetting: String
-        switch mode {
-        case nil:
-            modeSetting = "default"
-        case .off:
-            modeSetting = "off"
-        case .aux:
-            modeSetting = "aux"
-        }
-
-        do {
-            let _: EmptyResult? = try await client.mutation(
-                "repositories:update",
-                with: [
-                    "id": repositoryId,
-                    "latexCacheModeSetting": modeSetting,
-                ]
-            )
-        } catch {
-            // Backward-compatibility for deployments that only accept the legacy field.
-            let legacyArgs: [String: ConvexEncodable?] = [
-                "id": repositoryId,
-                "latexCacheMode": mode?.rawValue,
-            ]
-            let _: EmptyResult? = try await client.mutation("repositories:update", with: legacyArgs)
-        }
-    }
-
     // MARK: - Repository Files
 
     /// List files in a repository directory
@@ -508,6 +462,6 @@ private final class QuerySubscription {
     }
 }
 
-private struct DeleteAccountResult: Decodable {
+nonisolated private struct DeleteAccountResult: Decodable, Sendable {
     let deleted: Bool
 }

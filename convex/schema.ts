@@ -22,12 +22,12 @@ const extendedAuthTables = {
     // Custom fields for Overleaf credentials (Basic Auth: email + Git token)
     overleafEmail: v.optional(v.string()),
     overleafToken: v.optional(v.string()),
-    // LaTeX compilation cache preference (global default)
+    // Legacy storage only; remove after migrations:removeCompilationCacheSettings
+    // finishes on every deployment. No runtime code reads these preferences.
     latexCacheMode: v.optional(v.union(
       v.literal("off"),
       v.literal("aux")
     )),
-    // Allow compilation cache (master pause)
     latexCacheAllowed: v.optional(v.boolean()),
     // Background refresh default (used for repo inherit)
     backgroundRefreshDefault: v.optional(v.boolean()),
@@ -77,7 +77,7 @@ export default defineSchema({
       v.literal("error")
     ),
     backgroundRefreshEnabled: v.optional(v.union(v.boolean(), v.null())),
-    // LaTeX compilation cache preference (repo override)
+    // Legacy storage only; see migrations:removeCompilationCacheSettings.
     latexCacheMode: v.optional(v.union(
       v.literal("off"),
       v.literal("aux"),
@@ -149,13 +149,13 @@ export default defineSchema({
     // Last sync error (persisted for UI feedback)
     lastSyncError: v.optional(v.string()),
 
-    // Cached dependency hashes for file-level change detection
+    // Inputs recorded by the last build for display (not reused during compilation).
     cachedDependencies: v.optional(v.array(v.object({
       path: v.string(),
       hash: v.string(),
     }))),
 
-    // Cached dependency paths for sparse checkout (stored even if hashing fails)
+    // Input paths recorded by the last build, including paths without Git hashes.
     cachedDependencyPaths: v.optional(v.array(v.string())),
 
     // Last commit that actually affected this paper's dependencies
@@ -227,6 +227,7 @@ export default defineSchema({
     sessionId: v.id("mobileSessions"),
     tokenHash: v.string(),
     consumedAt: v.optional(v.number()),
+    replacementTokenHash: v.optional(v.string()),
   }).index("by_token_hash", ["tokenHash"]).index("by_session", ["sessionId"]),
 
   // Legacy mobile authentication tokens, retained for older installed clients.

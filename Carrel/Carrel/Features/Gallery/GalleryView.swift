@@ -57,24 +57,29 @@ struct GalleryView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
-                    HStack(spacing: 12) {
+                    HStack(spacing: 4) {
                         Button {
                             HapticManager.impact(.light)
                             Task {
                                 await viewModel.refreshAllPapers()
                             }
                         } label: {
-                            if viewModel.isRefreshingAll {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "play.fill")
+                            Group {
+                                if viewModel.isRefreshingAll {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "play.fill")
+                                }
                             }
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                         }
                         .disabled(viewModel.isRefreshingAll)
                         .help("Run refresh on papers that need sync")
                         .accessibilityLabel("Run papers")
                         .accessibilityHint("Run refresh on papers that need sync")
+                        .accessibilityIdentifier("gallery_run_papers")
 
                         Button {
                             HapticManager.impact(.light)
@@ -82,18 +87,25 @@ struct GalleryView: View {
                                 await viewModel.checkAllRepositories()
                             }
                         } label: {
-                            if viewModel.isSyncing {
-                                ProgressView()
-                                    .scaleEffect(0.8)
-                            } else {
-                                Image(systemName: "arrow.triangle.2.circlepath")
+                            Group {
+                                if viewModel.isSyncing {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                } else {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                }
                             }
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                         }
                         .disabled(viewModel.isSyncing)
                         .help("Refresh repositories")
                         .accessibilityLabel("Refresh repositories")
                         .accessibilityHint("Check all repositories for updates")
+                        .accessibilityIdentifier("gallery_refresh_repositories")
                     }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tint)
                 }
             }
             .task(id: authManager.userID) {

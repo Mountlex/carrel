@@ -5,15 +5,13 @@ import { buildPaper, buildPaperForMobile } from "../sync";
 
 vi.mock("../auth", () => ({ auth: { getUserId: async () => "user" } }));
 
-function fixture(compileError?: Error) {
+function fixture(compileError?: Error, paperOverrides: Record<string, unknown> = {}) {
   const runQuery = vi.fn(async (ref: FunctionReference<"query">, _args: Record<string, unknown>) => {
     void _args;
     switch (getFunctionName(ref)) {
-      case "git:getPaper": return { _id: "paper", trackedFileId: "file", repositoryId: "repo" };
+      case "git:getPaper": return { _id: "paper", trackedFileId: "file", repositoryId: "repo", ...paperOverrides };
       case "git:getRepository": return { _id: "repo", userId: "user", gitUrl: "https://example.com/repo", defaultBranch: "main" };
       case "git:getTrackedFile": return { repositoryId: "repo", pdfSourceType: "compile", filePath: "main.tex" };
-      case "users:getUserCacheModeInternal": return "off";
-      case "users:getUserCacheAllowedInternal": return true;
       case "sync:validateBuildAttempt": return true;
       default: throw new Error(`Unexpected query ${getFunctionName(ref)}`);
     }
@@ -72,3 +70,38 @@ describe("paper build completion", () => {
     expect(calls).toContainEqual(["sync:releaseBuildLock", expect.objectContaining({ status: "error", attemptId: "attempt" })]);
   });
 });
+
+for (const [client, build] of [["web", publicBuild], ["mobile", mobileBuild]] as const) {
+  describe(`${client} clean build scheduling`, () => {
+    it("builds a changed commit even with an existing dependency list", async () => {
+      const ctx = fixture(undefined, {
+        pdfFileId: "old-pdf", cachedCommitHash: "old-commit",
+        cachedDependencies: [{ path: "main.tex", hash: "old-hash" }],
+        cachedDependencyPaths: ["main.tex"],
+      });
+      expect((await build(ctx, { paperId: "paper", userId: "user" })).updated).toBe(true);
+      const compilation = ctx.runAction.mock.calls.find(([ref]) => getFunctionName(ref) === "latex:compileLatexInternal");
+      expect(compilation?.[1]).toMatchObject({ commitHash: "commit" });
+      expect(compilation?.[1]).not.toHaveProperty("knownDependencies");
+      expect(compilation?.[1]).not.toHaveProperty("previousDependencyHashes");
+    });
+
+    it("rebuilds when the old skip advanced the checked commit without building it", async () => {
+      const ctx = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "commit", builtFromCommitHash: "older" });
+      expect((await build(ctx, { paperId: "paper", userId: "user" })).updated).toBe(true);
+    });
+
+    it("avoids duplicate work for a successful unchanged commit", async () => {
+      const ctx = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "commit", builtFromCommitHash: "commit" });
+      expect((await build(ctx, { paperId: "paper", userId: "user" })).updated).toBe(false);
+      expect(ctx.runAction.mock.calls.map(([ref]) => getFunctionName(ref))).not.toContain("latex:compileLatexInternal");
+    });
+
+    it.each([{ force: true }, { needsSync: true }, { lastSyncError: "failed" }])(
+      "rebuilds an unchanged commit when requested or invalidated: %j", async (state) => {
+        const ctx = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "commit", builtFromCommitHash: "commit", ...state });
+        expect((await build(ctx, { paperId: "paper", userId: "user", force: "force" in state })).updated).toBe(true);
+      }
+    );
+  });
+}

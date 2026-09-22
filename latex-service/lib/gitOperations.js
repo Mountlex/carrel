@@ -3,7 +3,6 @@
  */
 
 const fs = require("fs/promises");
-const path = require("path");
 const { spawnAsync } = require("./subprocess");
 
 function redactCredentials(text) {
@@ -37,10 +36,10 @@ function formatGitError(result, fallback, timeout) {
  * @param {Object} [options.logger] - Logger instance
  * @returns {Promise<{success: boolean, error?: string}>}
  */
-async function cloneRepository({ authenticatedUrl, workDir, branch, timeout = 60000, logger }) {
+async function cloneRepository({ authenticatedUrl, workDir, branch, commitHash, timeout = 60000, logger }) {
   await fs.mkdir(workDir, { recursive: true });
 
-  const cloneArgs = ["clone", "--depth", "1"];
+  const cloneArgs = ["clone", "--depth", "1", "--no-tags"];
   if (branch) {
     cloneArgs.push("--branch", branch);
   }
@@ -58,65 +57,17 @@ async function cloneRepository({ authenticatedUrl, workDir, branch, timeout = 60
     };
   }
 
-  return { success: true };
-}
-
-/**
- * Clone a git repository with partial clone + sparse checkout.
- * Falls back to full clone if sparse paths are empty.
- */
-async function cloneRepositorySparse({
-  authenticatedUrl,
-  workDir,
-  branch,
-  sparsePaths,
-  timeout = 60000,
-  logger,
-}) {
-  await fs.mkdir(workDir, { recursive: true });
-
-  if (!sparsePaths || sparsePaths.length === 0) {
-    return cloneRepository({ authenticatedUrl, workDir, branch, timeout, logger });
-  }
-
-  const cloneArgs = ["clone", "--depth", "1", "--filter=blob:none", "--sparse"];
-  if (branch) {
-    cloneArgs.push("--branch", branch);
-  }
-  cloneArgs.push(authenticatedUrl, workDir);
-
-  const cloneResult = await spawnAsync("git", cloneArgs, {
-    timeout,
-    logger,
-  });
-
-  if (!cloneResult.success) {
-    return {
-      success: false,
-      error: formatGitError(cloneResult, "Failed to clone repository", timeout),
-    };
-  }
-
-  const initResult = await spawnAsync("git", ["-C", workDir, "sparse-checkout", "init", "--no-cone"], {
-    timeout,
-    logger,
-  });
-
-  if (!initResult.success) {
-    return { success: false, error: initResult.stderr || "Failed to init sparse checkout" };
-  }
-
-  const sparseFile = path.join(workDir, ".git", "info", "sparse-checkout");
-  await fs.mkdir(path.dirname(sparseFile), { recursive: true });
-  await fs.writeFile(sparseFile, sparsePaths.join("\n") + "\n");
-
-  const applyResult = await spawnAsync("git", ["-C", workDir, "sparse-checkout", "reapply"], {
-    timeout,
-    logger,
-  });
-
-  if (!applyResult.success) {
-    return { success: false, error: applyResult.stderr || "Failed to apply sparse checkout" };
+  if (commitHash) {
+    const head = await spawnAsync("git", ["-C", workDir, "rev-parse", "HEAD"], { timeout, logger });
+    if (!head.success) return { success: false, error: "Could not verify repository commit" };
+    if (head.stdout.trim().toLowerCase() !== commitHash.toLowerCase()) {
+      // The branch can advance between the update check and clone. Fetch only
+      // the requested revision, never label a newer PDF with an older commit.
+      const fetch = await spawnAsync("git", ["-C", workDir, "fetch", "--depth", "1", "origin", commitHash], { timeout, logger });
+      if (!fetch.success) return { success: false, error: formatGitError(fetch, "Failed to fetch requested commit", timeout) };
+      const checkout = await spawnAsync("git", ["-C", workDir, "checkout", "--detach", commitHash], { timeout, logger });
+      if (!checkout.success) return { success: false, error: formatGitError(checkout, "Failed to check out requested commit", timeout) };
+    }
   }
 
   return { success: true };
@@ -146,7 +97,6 @@ function isBinaryFile(filePath) {
 
 module.exports = {
   cloneRepository,
-  cloneRepositorySparse,
   formatGitError,
   redactCredentials,
   BINARY_EXTENSIONS,

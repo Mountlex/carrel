@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.carrel.app.core.auth.AuthManager
 import com.carrel.app.core.network.ConvexService
-import com.carrel.app.core.network.models.LatexCacheMode
 import com.carrel.app.core.network.models.NotificationPreferences
 import com.carrel.app.core.network.models.User
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -21,10 +20,6 @@ data class SettingsUiState(
     val notificationPreferences: NotificationPreferences = NotificationPreferences(),
     val isNotificationsLoading: Boolean = false,
     val isNotificationsUpdating: Boolean = false,
-    val latexCacheMode: LatexCacheMode = LatexCacheMode.AUX,
-    val isLatexCacheUpdating: Boolean = false,
-    val latexCacheAllowed: Boolean = true,
-    val isLatexCacheAllowedUpdating: Boolean = false,
     val backgroundRefreshDefault: Boolean = true,
     val isBackgroundRefreshDefaultUpdating: Boolean = false,
     val toastMessage: String? = null
@@ -56,8 +51,6 @@ class SettingsViewModel(
                         it.copy(
                             user = user,
                             isLoading = false,
-                            latexCacheMode = user?.latexCacheMode ?: LatexCacheMode.AUX,
-                            latexCacheAllowed = user?.latexCacheAllowed ?: true,
                             backgroundRefreshDefault = user?.backgroundRefreshDefault ?: true
                         )
                     }
@@ -133,42 +126,6 @@ class SettingsViewModel(
             .onSuccess {
                 _uiState.update { it.copy(isNotificationsUpdating = false) }
             }
-    }
-
-    fun updateLatexCacheMode(mode: LatexCacheMode) {
-        _uiState.update { it.copy(latexCacheMode = mode, isLatexCacheUpdating = true) }
-        viewModelScope.launch {
-            convexService.updateLatexCacheMode(mode)
-                .onFailure { exception ->
-                    _uiState.update {
-                        it.copy(
-                            error = exception.message,
-                            isLatexCacheUpdating = false
-                        )
-                    }
-                }
-                .onSuccess {
-                    _uiState.update { it.copy(isLatexCacheUpdating = false) }
-                }
-        }
-    }
-
-    fun updateLatexCacheAllowed(allowed: Boolean) {
-        _uiState.update { it.copy(latexCacheAllowed = allowed, isLatexCacheAllowedUpdating = true) }
-        viewModelScope.launch {
-            convexService.updateLatexCacheAllowed(allowed)
-                .onFailure { exception ->
-                    _uiState.update {
-                        it.copy(
-                            error = exception.message,
-                            isLatexCacheAllowedUpdating = false
-                        )
-                    }
-                }
-                .onSuccess {
-                    _uiState.update { it.copy(isLatexCacheAllowedUpdating = false) }
-                }
-        }
     }
 
     fun updateBackgroundRefreshDefault(enabled: Boolean) {

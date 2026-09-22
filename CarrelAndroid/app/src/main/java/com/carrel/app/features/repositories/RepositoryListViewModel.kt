@@ -4,7 +4,6 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.carrel.app.core.network.ConvexService
-import com.carrel.app.core.network.models.LatexCacheMode
 import com.carrel.app.core.network.models.Repository
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -23,10 +22,7 @@ data class RepositoryListUiState(
     val toastMessage: String? = null,
     val isBackgroundRefreshAllowed: Boolean = true,
     val backgroundRefreshDefault: Boolean = true,
-    val userCacheMode: LatexCacheMode = LatexCacheMode.AUX,
-    val isCompilationCacheAllowed: Boolean = true,
     val updatingRepoBackgroundId: String? = null,
-    val updatingRepoCacheId: String? = null
 )
 
 class RepositoryListViewModel(
@@ -99,8 +95,6 @@ class RepositoryListViewModel(
                 .onSuccess { user ->
                     _uiState.update {
                         it.copy(
-                            userCacheMode = user?.latexCacheMode ?: LatexCacheMode.AUX,
-                            isCompilationCacheAllowed = user?.latexCacheAllowed ?: true,
                             backgroundRefreshDefault = user?.backgroundRefreshDefault ?: true
                         )
                     }
@@ -210,35 +204,6 @@ class RepositoryListViewModel(
                         it.copy(
                             updatingRepoBackgroundId = null,
                             toastMessage = "Failed to update background refresh"
-                        )
-                    }
-                }
-        }
-    }
-
-    fun setCompilationCacheMode(repository: Repository, mode: LatexCacheMode?) {
-        if (_uiState.value.updatingRepoCacheId != null) return
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(updatingRepoCacheId = repository.id) }
-
-            convexService.setRepositoryLatexCacheMode(repository.id, mode)
-                .onSuccess {
-                    _uiState.update { state ->
-                        state.copy(
-                            repositories = state.repositories.map {
-                                if (it.id == repository.id) it.copy(latexCacheMode = mode) else it
-                            },
-                            updatingRepoCacheId = null,
-                            toastMessage = "Repository setting updated"
-                        )
-                    }
-                }
-                .onFailure {
-                    _uiState.update {
-                        it.copy(
-                            updatingRepoCacheId = null,
-                            toastMessage = "Failed to update compilation cache"
                         )
                     }
                 }

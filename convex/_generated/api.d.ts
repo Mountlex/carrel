@@ -33,6 +33,7 @@ import type * as lib_rateLimit from "../lib/rateLimit.js";
 import type * as lib_settings from "../lib/settings.js";
 import type * as lib_syncErrors from "../lib/syncErrors.js";
 import type * as lib_validation from "../lib/validation.js";
+import type * as migrations from "../migrations.js";
 import type * as mobileAuth from "../mobileAuth.js";
 import type * as mobileEmailAuth from "../mobileEmailAuth.js";
 import type * as mobileSessions from "../mobileSessions.js";
@@ -77,6 +78,7 @@ declare const fullApi: ApiFromModules<{
   "lib/settings": typeof lib_settings;
   "lib/syncErrors": typeof lib_syncErrors;
   "lib/validation": typeof lib_validation;
+  migrations: typeof migrations;
   mobileAuth: typeof mobileAuth;
   mobileEmailAuth: typeof mobileEmailAuth;
   mobileSessions: typeof mobileSessions;

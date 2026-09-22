@@ -79,7 +79,6 @@ import com.carrel.app.core.auth.AuthManager
 import com.carrel.app.core.cache.PDFCache
 import com.carrel.app.core.cache.ThumbnailCache
 import com.carrel.app.core.network.ConvexService
-import com.carrel.app.core.network.models.LatexCacheMode
 import com.carrel.app.core.notifications.PushNotificationManager
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -412,38 +411,6 @@ fun SettingsScreen(
                         headlineContent = { Text("Info") },
                         supportingContent = {
                             Text("Allow Background Refresh pauses or resumes all background refresh tasks. The default applies to repositories set to use it.")
-                        }
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(24.dp))
-
-            SectionTitle("Compilation")
-            SectionCard(modifier = Modifier.fillMaxWidth()) {
-                Column {
-                    PreferenceToggle(
-                        title = "Allow compilation cache",
-                        checked = uiState.latexCacheAllowed,
-                        enabled = !uiState.isLatexCacheAllowedUpdating,
-                        onCheckedChange = { enabled ->
-                            viewModel.updateLatexCacheAllowed(enabled)
-                        }
-                    )
-                    HorizontalDivider()
-                    PreferenceToggle(
-                        title = "Default for repositories",
-                        checked = uiState.latexCacheMode == LatexCacheMode.AUX,
-                        enabled = !uiState.isLatexCacheUpdating,
-                        onCheckedChange = { enabled ->
-                            viewModel.updateLatexCacheMode(if (enabled) LatexCacheMode.AUX else LatexCacheMode.OFF)
-                        }
-                    )
-                    HorizontalDivider()
-                    ListItem(
-                        headlineContent = { Text("Info") },
-                        supportingContent = {
-                            Text("Allow compilation cache pauses or resumes all cache use. The default applies to repositories set to use it.")
                         }
                     )
                 }

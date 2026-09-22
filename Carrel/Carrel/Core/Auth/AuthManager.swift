@@ -33,33 +33,38 @@ final class AuthManager {
 
         // Local documents remain readable offline even when the server session needs renewal.
         if !NetworkMonitor.shared.isConnected {
-            let papers = await LibraryStore.shared.load(accountID: claims.userID)
-            guard generation == sessionGeneration else { return }
-            isAuthenticated = !papers.isEmpty || claims.expiresAt > Date()
-            isUsingCachedSession = isAuthenticated
-            startTokenMonitor()
+            await restoreCachedSession(claims, generation: generation)
             return
         }
         if claims.expiresAt.timeIntervalSinceNow < 300 {
             if await refreshTokenSilently() { return }
             // A path update can arrive during the first refresh attempt at launch.
-            // Transient connection failures should not hide already saved papers.
+            // A connection failure is not evidence that the saved session expired.
             guard generation == sessionGeneration else { return }
             if claims.expiresAt <= Date() {
-                let papers = await LibraryStore.shared.load(accountID: claims.userID)
-                guard generation == sessionGeneration else { return }
-                isAuthenticated = !papers.isEmpty
-                isUsingCachedSession = isAuthenticated
-                startTokenMonitor()
+                await restoreCachedSession(claims, generation: generation)
                 return
             }
         }
         guard generation == sessionGeneration else { return }
         let authenticated = await ConvexService.shared.setAuthToken(token)
         guard generation == sessionGeneration else { return }
-        isAuthenticated = authenticated
-        isUsingCachedSession = !authenticated
-        if authenticated { startTokenMonitor() }
+        if authenticated {
+            isAuthenticated = true
+            isUsingCachedSession = false
+            startTokenMonitor()
+        } else {
+            await restoreCachedSession(claims, generation: generation)
+        }
+    }
+
+    private func restoreCachedSession(_ claims: SessionToken, generation: Int) async {
+        let hasRefreshToken = await keychain.loadRefreshToken() != nil
+        let papers = await LibraryStore.shared.load(accountID: claims.userID)
+        guard generation == sessionGeneration else { return }
+        isAuthenticated = hasRefreshToken || claims.expiresAt > Date() || !papers.isEmpty
+        isUsingCachedSession = isAuthenticated
+        startTokenMonitor()
     }
 
     func refreshSessionIfNeededOnAppActive() async {
@@ -88,8 +93,10 @@ final class AuthManager {
         let task = Task { [weak self] in
             guard let self else { return false }
             do {
-                guard let refreshToken = await keychain.loadRefreshToken() else { return false }
-                let response: TokenResponse = try await Self.request("api/mobile/refresh", body: ["refreshToken": refreshToken])
+                guard let body = try await keychain.prepareRefreshRequest() else { return false }
+                try Task.checkCancellation()
+                guard generation == sessionGeneration else { return false }
+                let response: TokenResponse = try await Self.request("api/mobile/refresh", body: body)
                 try await apply(response, generation: generation)
                 return true
             } catch let error as SessionError {
@@ -120,20 +127,18 @@ final class AuthManager {
 
     private func apply(_ response: TokenResponse, generation: Int) async throws {
         try Task.checkCancellation()
-        guard generation == sessionGeneration, let claims = SessionToken(response.accessToken), claims.expiresAt > Date() else {
-            throw SessionError.expired
-        }
+        guard generation == sessionGeneration else { throw CancellationError() }
+        guard let claims = SessionToken(response.accessToken), claims.expiresAt > Date() else { throw SessionError.connection }
         try await keychain.saveSession(accessToken: response.accessToken, refreshToken: response.refreshToken)
         try Task.checkCancellation()
         guard generation == sessionGeneration else { throw CancellationError() }
         let authenticated = await ConvexService.shared.setAuthToken(response.accessToken)
         try Task.checkCancellation()
         guard generation == sessionGeneration else { throw CancellationError() }
-        guard authenticated else { throw SessionError.connection }
         accessToken = response.accessToken
         userID = claims.userID
         isAuthenticated = true
-        isUsingCachedSession = false
+        isUsingCachedSession = !authenticated
         startTokenMonitor()
     }
 
@@ -194,7 +199,7 @@ final class AuthManager {
         request.httpBody = try JSONEncoder().encode(body)
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let response = response as? HTTPURLResponse else { throw SessionError.connection }
-        if [400, 401, 403].contains(response.statusCode) { throw SessionError.expired }
+        if [401, 403].contains(response.statusCode) { throw SessionError.expired }
         guard (200...299).contains(response.statusCode) else { throw SessionError.connection }
         return try JSONDecoder().decode(T.self, from: data)
     }

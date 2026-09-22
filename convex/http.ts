@@ -262,7 +262,13 @@ http.route({
         return jsonResponse({ error: "Invalid refresh token" }, 400, origin);
       }
       if (refreshToken.startsWith("v2.")) {
-        const nextToken = `v2.${generateSecureToken()}`;
+        // Updated clients persist their proposed replacement before requesting
+        // rotation, so a response lost in transit can be recovered after restart.
+        const proposedToken = body.nextRefreshToken;
+        if (proposedToken !== undefined && (typeof proposedToken !== "string" || !/^v2\.[a-f0-9]{64}$/.test(proposedToken) || proposedToken === refreshToken)) {
+          return jsonResponse({ error: "Invalid replacement refresh token" }, 400, origin);
+        }
+        const nextToken = proposedToken ?? `v2.${generateSecureToken()}`;
         const session = await ctx.runMutation(internal.mobileSessions.rotate, {
           tokenHash: await hashToken(refreshToken), nextTokenHash: await hashToken(nextToken),
         });

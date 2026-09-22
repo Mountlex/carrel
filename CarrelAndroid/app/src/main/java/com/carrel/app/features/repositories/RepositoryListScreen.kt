@@ -56,7 +56,6 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.carrel.app.core.network.ConvexService
-import com.carrel.app.core.network.models.LatexCacheMode
 import com.carrel.app.core.network.models.Repository
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -220,15 +219,10 @@ fun RepositoryListScreen(
             RepositorySettingsSheet(
                 repository = repository,
                 backgroundRefreshDefault = uiState.backgroundRefreshDefault,
-                userCacheMode = uiState.userCacheMode,
-                isCompilationCacheAllowed = uiState.isCompilationCacheAllowed,
                 isBackgroundRefreshAllowed = uiState.isBackgroundRefreshAllowed,
                 onBackgroundRefreshChange = { enabled ->
                     viewModel.setBackgroundRefresh(repository, enabled)
                 },
-                onCacheModeChange = { mode ->
-                    viewModel.setCompilationCacheMode(repository, mode)
-                }
             )
         }
     }
@@ -368,14 +362,10 @@ private fun SwipeableRepositoryCard(
 private fun RepositorySettingsSheet(
     repository: Repository,
     backgroundRefreshDefault: Boolean,
-    userCacheMode: LatexCacheMode,
-    isCompilationCacheAllowed: Boolean,
     isBackgroundRefreshAllowed: Boolean,
     onBackgroundRefreshChange: (Boolean?) -> Unit,
-    onCacheModeChange: (LatexCacheMode?) -> Unit
 ) {
     val currentBackground = repository.backgroundRefreshEnabled
-    val currentCache = repository.latexCacheMode
 
     Column(
         modifier = Modifier
@@ -419,44 +409,6 @@ private fun RepositorySettingsSheet(
             FilterChip(
                 selected = currentBackground == false,
                 onClick = { onBackgroundRefreshChange(false) },
-                label = { Text("Off") }
-            )
-        }
-
-        HorizontalDivider()
-
-        Text("Compilation Cache", style = MaterialTheme.typography.titleMedium)
-        Text(
-            text = "Default uses global setting: ${userCacheMode.displayName}",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = "Stores LaTeX aux/out files to speed up rebuilds for this repository.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (!isCompilationCacheAllowed) {
-            Text(
-                text = "Compilation cache is paused globally, so this repo will not use the cache until it's allowed.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            FilterChip(
-                selected = currentCache == null,
-                onClick = { onCacheModeChange(null) },
-                label = { Text("Default") }
-            )
-            FilterChip(
-                selected = currentCache == LatexCacheMode.AUX,
-                onClick = { onCacheModeChange(LatexCacheMode.AUX) },
-                label = { Text("On") }
-            )
-            FilterChip(
-                selected = currentCache == LatexCacheMode.OFF,
-                onClick = { onCacheModeChange(LatexCacheMode.OFF) },
                 label = { Text("Off") }
             )
         }

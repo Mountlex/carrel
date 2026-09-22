@@ -57,44 +57,9 @@
   },
   {
     "file": "convex/git.ts",
-    "code": 2615,
-    "message": "Type of property 'git' circularly references itself in mapped type '{ users: { viewer: FunctionReference<\"query\", \"public\", {}, { _id: Id<\"users\">; _creationTime: number; name: string | undefined; image: string | undefined; email: string | undefined; emailVerificationTime: number | undefined; ... 5 more ...; hasGitLabToken: boolean; } | null, string | undefined>; ... 34 more ...; de...'.",
-    "source": "const { api } = await import(\"./_generated/api\");",
-    "count": 1
-  },
-  {
-    "file": "convex/git.ts",
     "code": 7006,
     "message": "Parameter 'instance' implicitly has an 'any' type.",
     "source": "instances.map(async (instance) => {",
-    "count": 1
-  },
-  {
-    "file": "convex/git.ts",
-    "code": 7022,
-    "message": "'addSelfHostedGitLabInstanceWithTest' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    "source": "export const addSelfHostedGitLabInstanceWithTest = action({",
-    "count": 1
-  },
-  {
-    "file": "convex/git.ts",
-    "code": 7022,
-    "message": "'api' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    "source": "const { api } = await import(\"./_generated/api\");",
-    "count": 1
-  },
-  {
-    "file": "convex/git.ts",
-    "code": 7022,
-    "message": "'instanceId' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
-    "source": "const instanceId = await ctx.runMutation(api.users.addSelfHostedGitLabInstance, {",
-    "count": 1
-  },
-  {
-    "file": "convex/git.ts",
-    "code": 7023,
-    "message": "'handler' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
-    "source": "handler: async (ctx, args) => {",
     "count": 1
   },
   {
@@ -144,7 +109,7 @@
     "code": 2591,
     "message": "Cannot find name 'process'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add 'node' to the types field in your tsconfig.",
     "source": "const latexServiceUrl = process.env.LATEX_SERVICE_URL;",
-    "count": 2
+    "count": 1
   },
   {
     "file": "convex/latex.ts",
@@ -452,34 +417,6 @@
     "code": 2339,
     "message": "Property 'pdfSourceType' does not exist on type '{}'.",
     "source": "if (trackedFile && trackedFile.pdfSourceType === \"committed\") {",
-    "count": 2
-  },
-  {
-    "file": "convex/sync.ts",
-    "code": 2339,
-    "message": "Property 'pdfSourceType' does not exist on type '{}'.",
-    "source": "if (trackedFile && trackedFile.pdfSourceType === \"compile\") {",
-    "count": 2
-  },
-  {
-    "file": "convex/sync.ts",
-    "code": 7006,
-    "message": "Parameter 'dep' implicitly has an 'any' type.",
-    "source": "const hasChangedDependency = paper.cachedDependencies.some(dep => changedFilesSet.has(dep.path));",
-    "count": 2
-  },
-  {
-    "file": "convex/sync.ts",
-    "code": 7006,
-    "message": "Parameter 'dep' implicitly has an 'any' type.",
-    "source": "knownDependencies: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),",
-    "count": 2
-  },
-  {
-    "file": "convex/sync.ts",
-    "code": 7006,
-    "message": "Parameter 'dep' implicitly has an 'any' type.",
-    "source": "previousDependencyPaths: paper.cachedDependencyPaths ?? paper.cachedDependencies?.map((dep) => dep.path),",
     "count": 2
   },
   {

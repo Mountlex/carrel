@@ -59,12 +59,24 @@ export const rotate = internalMutation({
     const session = await ctx.db.get(token.sessionId);
     if (!session || !isActiveSession(session) || !await ctx.db.get(session.userId)) return null;
     if (token.consumedAt !== undefined) {
+      // The client persists its next secret before sending the request. Repeating
+      // that exact rotation recovers a lost response without accepting an old
+      // token alone. Only hashes are stored, including for retry recovery.
+      if (token.replacementTokenHash === args.nextTokenHash) {
+        const replacement = await ctx.db.query("mobileSessionRefreshTokens").withIndex("by_token_hash", q => q.eq("tokenHash", args.nextTokenHash)).unique();
+        return replacement?.sessionId === session._id && replacement.consumedAt === undefined
+          ? { sessionId: session._id, userId: session.userId, expiresAt: session.expiresAt }
+          : null;
+      }
       await revokeSession(ctx, session);
       return null;
     }
-    await ctx.db.patch(token._id, { consumedAt: Date.now() });
+    if (await ctx.db.query("mobileSessionRefreshTokens").withIndex("by_token_hash", q => q.eq("tokenHash", args.nextTokenHash)).unique()) return null;
+    const expiresAt = Date.now() + MOBILE_SESSION_LIFETIME_MS;
+    await ctx.db.patch(session._id, { expiresAt });
+    await ctx.db.patch(token._id, { consumedAt: Date.now(), replacementTokenHash: args.nextTokenHash });
     await ctx.db.insert("mobileSessionRefreshTokens", { sessionId: session._id, tokenHash: args.nextTokenHash });
-    return { sessionId: session._id, userId: session.userId, expiresAt: session.expiresAt };
+    return { sessionId: session._id, userId: session.userId, expiresAt };
   },
 });
 
@@ -89,6 +101,13 @@ export const sessionUser = internalQuery({
 export const expireSession = internalMutation({
   args: { sessionId: v.id("mobileSessions") },
   handler: async (ctx, { sessionId }) => {
+    const session = await ctx.db.get(sessionId);
+    // Existing scheduled jobs may predate a refresh. Revoked sessions still
+    // clean up immediately, including during account deletion.
+    if (session && isActiveSession(session)) {
+      await ctx.scheduler.runAt(session.expiresAt, internal.mobileSessions.expireSession, { sessionId });
+      return;
+    }
     const tokens = await ctx.db.query("mobileSessionRefreshTokens").withIndex("by_session", q => q.eq("sessionId", sessionId)).take(200);
     for (const token of tokens) await ctx.db.delete(token._id);
     if (tokens.length === 200) {

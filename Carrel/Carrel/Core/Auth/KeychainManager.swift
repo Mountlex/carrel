@@ -4,15 +4,16 @@ import Security
 actor KeychainManager {
     static let shared = KeychainManager()
 
-    private let service = "com.carrel.app"
+    private let service: String
 
     private enum Keys {
         static let convexAuthToken = "convex_auth_token"
         static let refreshToken = "refresh_token"
+        static let pendingRefresh = "pending_refresh"
         static let pendingRevocations = "pending_revocations"
     }
 
-    private init() {}
+    init(service: String = "com.carrel.app") { self.service = service }
 
     // MARK: - Convex Auth Token
 
@@ -54,6 +55,7 @@ actor KeychainManager {
 
     func clearRefreshToken() {
         delete(key: Keys.refreshToken)
+        delete(key: Keys.pendingRefresh)
     }
 
     func clearAllTokens() {
@@ -64,7 +66,29 @@ actor KeychainManager {
     /// Write the pair in one actor turn so sign-out cannot interleave the two writes.
     func saveSession(accessToken: String, refreshToken: String?) throws {
         try saveConvexAuthToken(accessToken)
-        if let refreshToken { try saveRefreshToken(refreshToken) }
+        if let refreshToken {
+            try saveRefreshToken(refreshToken)
+            delete(key: Keys.pendingRefresh)
+        }
+    }
+
+    /// Keep the proposed replacement across timeouts, app termination, and
+    /// failed Keychain writes. The server accepts retries of this exact pair.
+    func prepareRefreshRequest() throws -> [String: String]? {
+        guard let token = loadRefreshToken() else { return nil }
+        guard token.hasPrefix("v2.") else { return ["refreshToken": token] }
+        if let data = load(key: Keys.pendingRefresh),
+           let pending = try? JSONDecoder().decode([String: String].self, from: data),
+           pending["refreshToken"] == token, pending["nextRefreshToken"] != nil {
+            return pending
+        }
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else { throw KeychainError.saveFailed(status) }
+        let nextToken = "v2." + bytes.map { String(format: "%02x", $0) }.joined()
+        let pending = ["refreshToken": token, "nextRefreshToken": nextToken]
+        try save(key: Keys.pendingRefresh, data: JSONEncoder().encode(pending))
+        return pending
     }
 
     func pendingRevocations() -> [String] {

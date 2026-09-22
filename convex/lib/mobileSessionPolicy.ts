@@ -1,6 +1,7 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 
 export const MOBILE_ACCESS_LIFETIME_MS = 15 * 60 * 1000;
+// Successful refreshes renew this inactivity window; access JWTs remain short-lived.
 export const MOBILE_SESSION_LIFETIME_MS = 90 * 24 * 60 * 60 * 1000;
 export const MOBILE_CODE_LIFETIME_MS = 2 * 60 * 1000;
 

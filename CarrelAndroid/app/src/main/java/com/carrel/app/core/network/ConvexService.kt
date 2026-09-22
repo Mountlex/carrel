@@ -189,24 +189,6 @@ class ConvexService(
         }
     }
 
-    suspend fun updateLatexCacheMode(mode: LatexCacheMode): Result<Unit> {
-        return runCatching {
-            client.mutation(
-                "users:updateLatexCacheMode",
-                mapOf("latexCacheMode" to mode.name.lowercase())
-            )
-        }
-    }
-
-    suspend fun updateLatexCacheAllowed(allowed: Boolean): Result<Unit> {
-        return runCatching {
-            client.mutation(
-                "users:updateLatexCacheAllowed",
-                mapOf("latexCacheAllowed" to allowed)
-            )
-        }
-    }
-
     suspend fun updateBackgroundRefreshDefault(enabled: Boolean): Result<Unit> {
         return runCatching {
             client.mutation(
@@ -441,33 +423,6 @@ class ConvexService(
                     mapOf(
                         "id" to repositoryId,
                         "backgroundRefreshEnabled" to enabled
-                    )
-                )
-            }
-        }
-    }
-
-    suspend fun setRepositoryLatexCacheMode(repositoryId: String, mode: LatexCacheMode?): Result<Unit> {
-        return runCatching {
-            val modeSetting = when (mode) {
-                null -> "default"
-                LatexCacheMode.OFF -> "off"
-                LatexCacheMode.AUX -> "aux"
-            }
-            try {
-                client.mutation(
-                    "repositories:update",
-                    mapOf(
-                        "id" to repositoryId,
-                        "latexCacheModeSetting" to modeSetting
-                    )
-                )
-            } catch (_: Exception) {
-                client.mutation(
-                    "repositories:update",
-                    mapOf(
-                        "id" to repositoryId,
-                        "latexCacheMode" to mode?.name?.lowercase()
                     )
                 )
             }
