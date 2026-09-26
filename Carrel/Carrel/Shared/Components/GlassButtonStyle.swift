@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct CapsuleLiquidGlassButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         let shape = Capsule()
         configuration.label
@@ -13,9 +14,11 @@ struct CapsuleLiquidGlassButtonStyle: ButtonStyle {
                 shape
                     .strokeBorder(GlassTheme.overlayStroke, lineWidth: 0.8)
             }
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
             .opacity(configuration.isPressed ? 0.95 : 1)
-            .animation(GlassTheme.quickMotion, value: configuration.isPressed)
+            .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: configuration.isPressed)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 }
 

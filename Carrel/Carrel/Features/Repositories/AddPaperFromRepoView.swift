@@ -4,8 +4,11 @@ struct AddPaperFromRepoView: View {
     let repository: Repository
     @State private var viewModel: AddPaperFromRepoViewModel
     @State private var selectedFilePath: String?
+    @State private var createdPaperID: String?
+    @State private var createdPaperAccountID: String?
     @State private var configureDetent: PresentationDetent = .large
     @Environment(\.dismiss) private var dismiss
+    @Environment(AuthManager.self) private var authManager
 
     init(repository: Repository) {
         self.repository = repository
@@ -19,14 +22,27 @@ struct AddPaperFromRepoView: View {
             .task {
                 await viewModel.loadFiles()
             }
+            .onDisappear { viewModel.cancelLoading() }
             .sheet(item: Binding(
                 get: { selectedFilePath.map { SelectedFile(path: $0) } },
                 set: { selectedFilePath = $0?.path }
-            )) { file in
+            ), onDismiss: {
+                guard let paperID = createdPaperID else { return }
+                let accountID = createdPaperAccountID
+                createdPaperID = nil
+                createdPaperAccountID = nil
+                guard authManager.isAuthenticated, accountID != nil, authManager.userID == accountID else { return }
+                dismiss()
+                AppNavigationCoordinator.shared.openPaper(id: paperID, buildOnOpen: true)
+            }) { file in
                 ConfigurePaperSheet(
                     repository: repository,
                     filePath: file.path,
-                    onDismiss: { dismiss() }
+                    onCreated: { paperID in
+                        createdPaperID = paperID
+                        createdPaperAccountID = authManager.userID
+                        selectedFilePath = nil
+                    }
                 )
                 .presentationDetents([.medium, .large], selection: $configureDetent)
                 .presentationDragIndicator(.visible)
@@ -45,7 +61,7 @@ struct AddPaperFromRepoView: View {
             Divider()
 
             // File list
-            if viewModel.isLoadingFiles {
+            if viewModel.isLoadingFiles || (!viewModel.hasLoadedFiles && viewModel.loadError == nil) {
                 Spacer()
                 ProgressView("Loading files...")
                 Spacer()
@@ -88,29 +104,41 @@ struct AddPaperFromRepoView: View {
                 } label: {
                     Image(systemName: "house.fill")
                         .font(.caption)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .accessibilityLabel("Repository root")
+                .accessibilityHint("Show files at the top level")
 
                 if !viewModel.breadcrumbs.isEmpty {
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
 
                 ForEach(Array(viewModel.breadcrumbs.enumerated()), id: \.offset) { index, name in
-                    Button(name) {
+                    Button {
                         Task {
                             await viewModel.navigateToBreadcrumb(index: index)
                         }
+                    } label: {
+                        Text(name)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .accessibilityLabel("Folder, \(name)")
+                    .accessibilityHint("Show files in this folder")
 
                     if index < viewModel.breadcrumbs.count - 1 {
                         Image(systemName: "chevron.right")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
                 }
             }
@@ -130,12 +158,13 @@ struct AddPaperFromRepoView: View {
                             FileRow(
                                 icon: "arrow.left",
                                 iconColor: .secondary,
-                                name: "..",
+                                name: "Parent Folder",
                                 isTracked: false,
                                 isInteractive: false
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint("Go up one folder")
                 }
 
                 ForEach(viewModel.files) { file in
@@ -154,6 +183,8 @@ struct AddPaperFromRepoView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Folder, \(file.name)")
+                        .accessibilityHint("Open folder")
                     } else {
                         let isTracked = viewModel.isFileTracked(file.path)
                         if isTracked {
@@ -179,6 +210,7 @@ struct AddPaperFromRepoView: View {
                                 )
                             }
                             .buttonStyle(.plain)
+                            .accessibilityHint("Add this file as a paper")
                         }
                     }
                 }
@@ -204,6 +236,7 @@ private struct FileRow: View {
     let name: String
     let isTracked: Bool
     let isInteractive: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         GlassRow(isInteractive: isInteractive) {
@@ -212,10 +245,13 @@ private struct FileRow: View {
                     .font(.title3)
                     .foregroundStyle(iconColor)
                     .frame(width: 24)
+                    .accessibilityHidden(true)
 
                 Text(name)
                     .font(.body)
-                    .lineLimit(1)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .truncationMode(.middle)
+                    .fixedSize(horizontal: false, vertical: true)
                     .foregroundStyle(isTracked ? .secondary : .primary)
 
                 Spacer()
@@ -224,9 +260,13 @@ private struct FileRow: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.body)
                         .foregroundStyle(GlassTheme.success)
+                        .accessibilityHidden(true)
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(isTracked ? "Already added" : "")
     }
 }
 
@@ -234,4 +274,5 @@ private struct FileRow: View {
     NavigationStack {
         AddPaperFromRepoView(repository: .preview)
     }
+    .environment(AuthManager())
 }

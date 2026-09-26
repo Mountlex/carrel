@@ -2,11 +2,15 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AuthManager.self) private var authManager
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @State private var viewModel: SettingsViewModel?
     @State private var showingLogoutConfirmation = false
     @State private var showingDeleteConfirmation = false
     @State private var pdfCacheSize: Int64 = 0
     @State private var thumbnailCacheSize: Int64 = 0
+    @State private var showingRemoveDownloadsConfirmation = false
+    @State private var isRemovingDownloads = false
 
     var body: some View {
         ZStack {
@@ -26,11 +30,28 @@ struct SettingsView: View {
             }
             await viewModel?.loadUser()
             await viewModel?.loadNotificationPreferences()
-            if let viewModel {
-                syncNotificationPreference(viewModel: viewModel)
-            }
+        }
+        .task {
             pdfCacheSize = await PDFCache.shared.cacheSize()
             thumbnailCacheSize = await ThumbnailCache.shared.cacheSize()
+        }
+        .onChange(of: authManager.userID) { _, userID in
+            viewModel?.cancelPendingUpdates()
+            guard userID != nil else {
+                viewModel = nil
+                return
+            }
+            let replacement = SettingsViewModel(authManager: authManager)
+            viewModel = replacement
+            Task {
+                await replacement.loadUser()
+                await replacement.loadNotificationPreferences()
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task { await viewModel?.resumeNotificationSettings() }
+            }
         }
     }
 
@@ -171,83 +192,121 @@ struct SettingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .center)
         } else {
-            Text("Failed to load user")
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(viewModel.userLoadError ?? "Your account could not be loaded.")
+                    .foregroundStyle(.secondary)
+                Button("Try Again") { Task { await viewModel.loadUser() } }
+                    .frame(minHeight: 44)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func storageSectionContent() -> some View {
-            VStack(alignment: .leading, spacing: 12) {
-            LabeledContent("PDF Cache", value: formatBytes(pdfCacheSize))
+        VStack(alignment: .leading, spacing: 12) {
+            LabeledContent("Downloaded PDFs", value: formatBytes(pdfCacheSize))
             Divider()
-            LabeledContent("Thumbnail Cache", value: formatBytes(thumbnailCacheSize))
+            LabeledContent("Preview Images", value: formatBytes(thumbnailCacheSize))
             Divider()
+            Text("Downloaded files let you read papers offline. Removing them frees space on this device.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             Button {
-                Task {
-                    await PDFCache.shared.clearCache()
-                    await ThumbnailCache.shared.clearCache()
-                    pdfCacheSize = 0
-                    thumbnailCacheSize = 0
-                }
+                showingRemoveDownloadsConfirmation = true
             } label: {
                 HStack {
                     Spacer()
-                    Text("Clear All Caches")
+                    if isRemovingDownloads { ProgressView() }
+                    Text(isRemovingDownloads ? "Removing Downloads…" : "Remove Downloads")
                     Spacer()
                 }
-                .padding(.vertical, 4)
+                .frame(minHeight: 44)
             }
             .buttonStyle(.glass)
-            .disabled(pdfCacheSize == 0 && thumbnailCacheSize == 0)
-            .accessibilityHint("Removes all cached PDFs and thumbnails")
+            .disabled(isRemovingDownloads || (pdfCacheSize == 0 && thumbnailCacheSize == 0))
+            .accessibilityHint("Removes downloaded PDFs and preview images from this device")
+            .confirmationDialog(
+                "Remove downloaded files?",
+                isPresented: $showingRemoveDownloadsConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("Remove Downloads", role: .destructive) {
+                    Task {
+                        isRemovingDownloads = true
+                        await PDFCache.shared.clearCache()
+                        await ThumbnailCache.shared.clearCache()
+                        pdfCacheSize = await PDFCache.shared.cacheSize()
+                        thumbnailCacheSize = await ThumbnailCache.shared.cacheSize()
+                        isRemovingDownloads = false
+                    }
+                }
+            } message: {
+                Text("You will need an internet connection to download these PDFs and preview images again. Your papers and repositories will remain in your account.")
+            }
         }
     }
 
     private func notificationsSectionContent(viewModel: SettingsViewModel) -> some View {
         VStack(alignment: .leading, spacing: 12) {
+            if viewModel.isNotificationsLoading || (!viewModel.hasLoadedNotificationPreferences && viewModel.notificationLoadError == nil) {
+                ProgressView("Loading notification settings…")
+                    .font(.subheadline)
+            }
+            if let message = viewModel.notificationLoadError {
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("Try Again") { Task { await viewModel.loadNotificationPreferences() } }
+                    .frame(minHeight: 44)
+            }
+            if viewModel.hasLoadedNotificationPreferences {
+                notificationControls(viewModel: viewModel)
+                    .disabled(viewModel.isNotificationsLoading)
+            }
+            if viewModel.isNotificationsUpdating {
+                ProgressView("Saving changes…")
+                    .font(.caption)
+            }
+        }
+    }
+
+    private func notificationControls(viewModel: SettingsViewModel) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
             Toggle("Enable Notifications", isOn: preferenceBinding(\.enabled, viewModel: viewModel))
-                .onChange(of: viewModel.notificationPreferences.enabled) { _, enabled in
-                    Task { @MainActor in
-                        if enabled {
-                            PushNotificationManager.shared.setNotificationsEnabled(true)
-                            let granted = await PushNotificationManager.shared.requestAuthorization()
-                            if !granted {
-                                PushNotificationManager.shared.setNotificationsEnabled(false)
-                                viewModel.notificationPreferences.enabled = false
-                                viewModel.queueNotificationPreferencesUpdate()
-                                return
-                            }
-                        } else {
-                            PushNotificationManager.shared.setNotificationsEnabled(false)
-                        }
-                        viewModel.queueNotificationPreferencesUpdate()
+                .disabled(viewModel.isRequestingNotificationAuthorization)
+
+            if viewModel.notificationPreferences.enabled {
+                if viewModel.notificationAuthorizationStatus == .denied {
+                    Text("Notifications are enabled for your account, but blocked on this device. Allow them in Settings to receive alerts here.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { openURL(url) }
                     }
+                    .frame(minHeight: 44)
+                } else if viewModel.notificationAuthorizationStatus == .notDetermined {
+                    Button("Allow Notifications on This Device") {
+                        Task { await viewModel.authorizeNotificationsOnThisDevice() }
+                    }
+                    .frame(minHeight: 44)
+                    .disabled(viewModel.isRequestingNotificationAuthorization)
                 }
+            }
 
             Divider()
 
             Toggle("Build Completed", isOn: preferenceBinding(\.buildSuccess, viewModel: viewModel))
                 .disabled(!viewModel.notificationPreferences.enabled)
-                .onChange(of: viewModel.notificationPreferences.buildSuccess) { _, _ in
-                    viewModel.queueNotificationPreferencesUpdate()
-                }
 
             Divider()
 
             Toggle("Build Failed", isOn: preferenceBinding(\.buildFailure, viewModel: viewModel))
                 .disabled(!viewModel.notificationPreferences.enabled)
-                .onChange(of: viewModel.notificationPreferences.buildFailure) { _, _ in
-                    viewModel.queueNotificationPreferencesUpdate()
-                }
 
             Divider()
 
             Toggle("Paper Updated", isOn: preferenceBinding(\.paperUpdated, viewModel: viewModel))
                 .disabled(!viewModel.notificationPreferences.enabled || !viewModel.notificationPreferences.backgroundSync)
-                .onChange(of: viewModel.notificationPreferences.paperUpdated) { _, _ in
-                    viewModel.queueNotificationPreferencesUpdate()
-                }
 
             if !viewModel.notificationPreferences.backgroundSync {
                 Text("Allow Background Refresh to receive update notifications.")
@@ -273,9 +332,6 @@ struct SettingsView: View {
                     || !viewModel.notificationPreferences.paperUpdated
                     || !viewModel.notificationPreferences.backgroundSync
                 )
-                .onChange(of: viewModel.notificationPreferences.updateCooldownMinutes) { _, _ in
-                    viewModel.queueNotificationPreferencesUpdate()
-                }
 
                 Text("If new commits arrive while a paper is already out of sync, we will notify you at most once per interval when Background Refresh is allowed. Choose Never to disable update notifications.")
                     .font(.caption)
@@ -290,9 +346,7 @@ struct SettingsView: View {
     private func backgroundRefreshSectionContent(viewModel: SettingsViewModel) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Toggle("Allow Background Refresh", isOn: preferenceBinding(\.backgroundSync, viewModel: viewModel))
-                .onChange(of: viewModel.notificationPreferences.backgroundSync) { _, _ in
-                    viewModel.queueNotificationPreferencesUpdate()
-                }
+                .disabled(!viewModel.hasLoadedNotificationPreferences || viewModel.isNotificationsLoading)
                 .accessibilityHint("Allows periodic sync checks for enabled repositories.")
 
             Divider()
@@ -302,12 +356,16 @@ struct SettingsView: View {
                 isOn: Binding(
                     get: { viewModel.backgroundRefreshDefault },
                     set: { isOn in
-                        viewModel.backgroundRefreshDefault = isOn
-                        Task { await viewModel.updateBackgroundRefreshDefault() }
+                        Task { await viewModel.setBackgroundRefreshDefault(isOn) }
                     }
                 )
             )
-            .disabled(viewModel.isBackgroundRefreshDefaultUpdating)
+            .disabled(!viewModel.hasLoadedBackgroundRefreshDefault || viewModel.isLoading || viewModel.isBackgroundRefreshDefaultUpdating)
+
+            if viewModel.isBackgroundRefreshDefaultUpdating {
+                ProgressView("Saving default…")
+                    .font(.caption)
+            }
 
             Divider()
 
@@ -318,17 +376,15 @@ struct SettingsView: View {
         .tint(GlassTheme.accent)
     }
 
-    private func syncNotificationPreference(viewModel: SettingsViewModel) {
-        PushNotificationManager.shared.setNotificationsEnabled(viewModel.notificationPreferences.enabled)
-    }
-
     private func preferenceBinding(
         _ keyPath: WritableKeyPath<NotificationPreferences, Bool>,
         viewModel: SettingsViewModel
     ) -> Binding<Bool> {
         Binding(
             get: { viewModel.notificationPreferences[keyPath: keyPath] },
-            set: { viewModel.notificationPreferences[keyPath: keyPath] = $0 }
+            set: { value in
+                Task { await viewModel.setNotificationPreference(keyPath, to: value) }
+            }
         )
     }
 
@@ -338,7 +394,9 @@ struct SettingsView: View {
     ) -> Binding<Int> {
         Binding(
             get: { viewModel.notificationPreferences[keyPath: keyPath] },
-            set: { viewModel.notificationPreferences[keyPath: keyPath] = $0 }
+            set: { value in
+                Task { await viewModel.setNotificationPreference(keyPath, to: value) }
+            }
         )
     }
 

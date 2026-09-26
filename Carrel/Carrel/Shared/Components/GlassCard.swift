@@ -85,12 +85,14 @@ enum GlassTheme {
     static let cardStroke: Color = Color(uiColor: .separator).opacity(0.25)
     static let overlayStroke: Color = Color.white.opacity(0.28)
 
-    static let accent: Color = Color(red: 14.0 / 255.0, green: 165.0 / 255.0, blue: 233.0 / 255.0) // #0EA5E9
-    static let info: Color = accent
-    static let success: Color = Color(red: 34.0 / 255.0, green: 197.0 / 255.0, blue: 94.0 / 255.0) // #22C55E
-    static let warning: Color = Color(red: 245.0 / 255.0, green: 158.0 / 255.0, blue: 11.0 / 255.0) // #F59E0B
-    static let error: Color = Color(red: 239.0 / 255.0, green: 68.0 / 255.0, blue: 68.0 / 255.0) // #EF4444
-    static let statusNeutral: Color = .gray
+    static let accent = GlassStatusColor.accent.color
+    static let info = accent
+    static let onAccentUIColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
+    static let onAccent = Color(uiColor: onAccentUIColor)
+    static let success = GlassStatusColor.success.color
+    static let warning = GlassStatusColor.warning.color
+    static let error = GlassStatusColor.error.color
+    static let statusNeutral = GlassStatusColor.neutral.color
 
     static let motion = Animation.spring(response: 0.32, dampingFraction: 0.86, blendDuration: 0.12)
     static let quickMotion = Animation.easeInOut(duration: 0.22)
@@ -101,6 +103,40 @@ enum GlassTheme {
 
     static var bannerShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: bannerCornerRadius, style: .continuous)
+    }
+}
+
+/// Text and symbols share semantic hues, with darker ink on light surfaces and
+/// brighter ink on dark surfaces. Increase Contrast selects the stronger pair.
+nonisolated enum GlassStatusColor: CaseIterable, Sendable {
+    case accent, success, warning, error, neutral
+
+    var color: Color { Color(uiColor: uiColor) }
+
+    var uiColor: UIColor {
+        UIColor { traits in resolvedColor(for: traits) }
+    }
+
+    func resolvedColor(for traits: UITraitCollection) -> UIColor {
+        let palette: (light: UInt32, dark: UInt32, highLight: UInt32, highDark: UInt32)
+        switch self {
+        case .accent: palette = (0x00638E, 0x38BDF8, 0x004366, 0xE0F2FE)
+        case .success: palette = (0x166534, 0x4ADE80, 0x0B4B24, 0xBBF7D0)
+        case .warning: palette = (0x8A4B00, 0xFBBF24, 0x562D00, 0xFEF3C7)
+        case .error: palette = (0xB42323, 0xFB8282, 0x7F1414, 0xFFE0E0)
+        case .neutral: palette = (0x52525B, 0xBDBDC5, 0x3F3F46, 0xF4F4F5)
+        }
+        let isDark = traits.userInterfaceStyle == .dark
+        let highContrast = traits.accessibilityContrast == .high
+        let hex = highContrast
+            ? (isDark ? palette.highDark : palette.highLight)
+            : (isDark ? palette.dark : palette.light)
+        return UIColor(
+            red: CGFloat((hex >> 16) & 0xFF) / 255,
+            green: CGFloat((hex >> 8) & 0xFF) / 255,
+            blue: CGFloat(hex & 0xFF) / 255,
+            alpha: 1
+        )
     }
 }
 

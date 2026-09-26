@@ -3,6 +3,7 @@ import Network
 
 extension Notification.Name {
     static let networkStatusChanged = Notification.Name("networkStatusChanged")
+    static let accountPreferencesChanged = Notification.Name("accountPreferencesChanged")
 }
 
 /// Monitors network connectivity status using NWPathMonitor.

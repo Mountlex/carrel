@@ -8,10 +8,17 @@ struct GalleryView: View {
     @Environment(AppNavigationCoordinator.self) private var appNavigation
     @State private var viewModel = GalleryViewModel()
     @State private var selectedPaper: Paper?
+    @State private var selectedPaperBuildOnOpen = false
     @State private var openingPaperId: String?
+    @State private var openPaperTask: Task<Void, Never>?
+    @State private var paperOpenGeneration = 0
     @State private var pendingPaperLookupID: String?
+    @State private var pendingPaperLookupTask: Task<Void, Never>?
+    @State private var pendingPaperLookupGeneration = 0
     @State private var searchText = ""
     @State private var isOffline = false
+    @State private var retryRequest = 0
+    @State private var paperUpdateTask: Task<Void, Never>?
     private let searchBarTopInset: CGFloat = 8
 
     private var columns: [GridItem] {
@@ -31,10 +38,10 @@ struct GalleryView: View {
 
     private var operationStatus: (icon: String, text: String)? {
         if viewModel.isRefreshingAll, let progress = viewModel.refreshProgress {
-            return ("play.fill", "Running \(progress.current)/\(progress.total)")
+            return ("play.fill", "Updating PDFs \(progress.current)/\(progress.total)")
         }
         if viewModel.isSyncing {
-            return ("arrow.triangle.2.circlepath", "Refreshing repositories")
+            return ("arrow.triangle.2.circlepath", "Checking repositories")
         }
         return nil
     }
@@ -46,6 +53,9 @@ struct GalleryView: View {
             .searchable(text: $searchText, prompt: "Search papers")
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 8) {
+                    if !viewModel.papers.isEmpty && viewModel.subscriptionState.needsRecovery {
+                        ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true) { retryRequest += 1 }
+                    }
                     if let operationStatus {
                         GalleryOperationChip(icon: operationStatus.icon, text: operationStatus.text)
                             .padding(.horizontal, 16)
@@ -53,15 +63,18 @@ struct GalleryView: View {
                     }
                     Color.clear.frame(height: searchBarTopInset)
                 }
-                .animation(GlassTheme.quickMotion, value: operationStatus?.text)
+                .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: operationStatus?.text)
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 4) {
                         Button {
                             HapticManager.impact(.light)
-                            Task {
-                                await viewModel.refreshAllPapers()
+                            let accountID = authManager.userID
+                            paperUpdateTask = Task {
+                                await viewModel.refreshAllPapers(shouldContinue: {
+                                    authManager.isAuthenticated && authManager.userID == accountID
+                                })
                             }
                         } label: {
                             Group {
@@ -76,9 +89,9 @@ struct GalleryView: View {
                             .contentShape(Rectangle())
                         }
                         .disabled(viewModel.isRefreshingAll)
-                        .help("Run refresh on papers that need sync")
-                        .accessibilityLabel("Run papers")
-                        .accessibilityHint("Run refresh on papers that need sync")
+                        .help("Update PDFs with changes available")
+                        .accessibilityLabel("Update PDFs")
+                        .accessibilityHint("Update papers with changes available")
                         .accessibilityIdentifier("gallery_run_papers")
 
                         Button {
@@ -99,8 +112,8 @@ struct GalleryView: View {
                             .contentShape(Rectangle())
                         }
                         .disabled(viewModel.isSyncing)
-                        .help("Refresh repositories")
-                        .accessibilityLabel("Refresh repositories")
+                        .help("Check repositories for updates")
+                        .accessibilityLabel("Check repositories")
                         .accessibilityHint("Check all repositories for updates")
                         .accessibilityIdentifier("gallery_refresh_repositories")
                     }
@@ -108,9 +121,19 @@ struct GalleryView: View {
                     .foregroundStyle(.tint)
                 }
             }
-            .task(id: authManager.userID) {
+            .task(id: "\(authManager.userID ?? "")-\(retryRequest)") {
                 await viewModel.loadCachedLibrary(userID: authManager.userID)
                 await viewModel.runSubscription()
+            }
+            .onDisappear {
+                cancelPaperOpening()
+                if !authManager.isAuthenticated { paperUpdateTask?.cancel() }
+            }
+            .onChange(of: authManager.userID) { _, _ in
+                cancelPaperOpening()
+                selectedPaper = nil
+                selectedPaperBuildOnOpen = false
+                paperUpdateTask?.cancel()
             }
             .confirmationDialog("Delete paper?", isPresented: Binding(
                 get: { paperToDelete != nil }, set: { if !$0 { paperToDelete = nil } }
@@ -121,9 +144,12 @@ struct GalleryView: View {
             } message: { paper in
                 Text("Remove \(paper.title ?? "this paper") from Carrel? Your original repository file is kept. This cannot be undone.")
             }
-            .sheet(item: $selectedPaper, onDismiss: { viewModel.refreshCacheState() }) { paper in
+            .paperReaderPresentation(item: $selectedPaper, onDismiss: {
+                selectedPaperBuildOnOpen = false
+                viewModel.refreshCacheState()
+            }) { paper in
                 NavigationStack {
-                    PaperDetailView(paper: paper)
+                    PaperDetailView(paper: paper, buildOnOpen: selectedPaperBuildOnOpen)
                 }
             }
             .overlay(alignment: .top) {
@@ -149,7 +175,8 @@ struct GalleryView: View {
                 isOffline = !NetworkMonitor.shared.isConnected
                 handlePendingPaperNavigation()
             }
-            .onChange(of: appNavigation.pendingPaperID) { _, _ in
+            .onChange(of: appNavigation.pendingPaperID) { _, pendingID in
+                if pendingPaperLookupID != pendingID { cancelPendingPaperLookup() }
                 handlePendingPaperNavigation()
             }
             .onChange(of: viewModel.papers) { _, _ in
@@ -159,13 +186,18 @@ struct GalleryView: View {
                 guard !isLoading else { return }
                 handlePendingPaperNavigation()
             }
+            .onChange(of: openingPaperId) { _, openingID in
+                if openingID == nil { handlePendingPaperNavigation() }
+            }
     }
 
     @ViewBuilder
     private func galleryContent(viewModel: GalleryViewModel) -> some View {
         if viewModel.isLoading && viewModel.papers.isEmpty {
             loadingSkeleton
-        } else if viewModel.papers.isEmpty && !viewModel.isLoading {
+        } else if viewModel.papers.isEmpty && viewModel.subscriptionState.needsRecovery {
+            ConnectionStatusView(state: viewModel.subscriptionState) { retryRequest += 1 }
+        } else if viewModel.papers.isEmpty {
             emptyState
         } else if filteredPapers.isEmpty && !searchText.isEmpty {
             ContentUnavailableView.search(text: searchText)
@@ -179,9 +211,10 @@ struct GalleryView: View {
                         Button { openPaper(paper) } label: {
                         PaperCard(
                             paper: paper,
-                            isSyncing: viewModel.syncingPaperId == paper.id,
+                            isSyncing: viewModel.isPaperBuilding(paper),
                             isOffline: isOffline || authManager.isUsingCachedSession,
-                            isCached: viewModel.isPaperCached(paper.id)
+                            isCached: viewModel.isPaperCached(paper.id),
+                            isPreviousVersionCached: viewModel.isPreviousVersionCached(paper.id)
                         )
                         .scaleEffect(isOpening ? 0.97 : 1.0)
                         .opacity(isOpening ? 0.68 : 1.0)
@@ -197,16 +230,18 @@ struct GalleryView: View {
                                     await viewModel.buildPaper(paper)
                                 }
                             } label: {
-                                Label("Sync", systemImage: "arrow.clockwise")
+                                Label("Update PDF", systemImage: "arrow.clockwise")
                             }
+                            .disabled(viewModel.isPaperBuilding(paper))
 
                             Button {
                                 Task {
                                     await viewModel.buildPaper(paper, force: true)
                                 }
                             } label: {
-                                Label("Force Rebuild", systemImage: "hammer")
+                                Label("Rebuild PDF", systemImage: "hammer")
                             }
+                            .disabled(viewModel.isPaperBuilding(paper))
 
                             Divider()
 
@@ -239,6 +274,7 @@ struct GalleryView: View {
         } actions: {
             Link("Add Repository", destination: AuthManager.siteURL.appendingPathComponent("repositories"))
                 .buttonStyle(.borderedProminent)
+                .foregroundStyle(GlassTheme.onAccent)
         }
     }
 
@@ -252,28 +288,47 @@ struct GalleryView: View {
             .padding(16)
         }
         .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Loading papers")
     }
 
-    private func openPaper(_ paper: Paper) {
-        guard openingPaperId == nil else { return }
+    @discardableResult
+    private func openPaper(_ paper: Paper, buildOnOpen: Bool = false) -> Bool {
+        guard openingPaperId == nil, authManager.isAuthenticated,
+              let accountID = authManager.userID, appNavigation.selectedTab == .papers else { return false }
+        paperOpenGeneration += 1
+        let generation = paperOpenGeneration
 
         HapticManager.impact(.light)
         withAnimation(reduceMotion ? nil : GlassTheme.quickMotion) {
             openingPaperId = paper.id
         }
 
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(130))
+        openPaperTask = Task { @MainActor in
+            defer {
+                if paperOpenGeneration == generation {
+                    openingPaperId = nil
+                    openPaperTask = nil
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
+            guard !Task.isCancelled, paperOpenGeneration == generation,
+                  authManager.isAuthenticated, authManager.userID == accountID,
+                  appNavigation.selectedTab == .papers else { return }
+            selectedPaperBuildOnOpen = buildOnOpen
             selectedPaper = paper
             withAnimation(reduceMotion ? nil : GlassTheme.quickMotion) {
                 openingPaperId = nil
             }
         }
+        return true
     }
 
     private func handlePendingPaperNavigation() {
+        guard appNavigation.selectedTab == .papers, authManager.isAuthenticated,
+              let accountID = authManager.userID else { return }
         guard let pendingPaperID = appNavigation.pendingPaperID else {
-            pendingPaperLookupID = nil
+            cancelPendingPaperLookup()
             return
         }
 
@@ -283,33 +338,67 @@ struct GalleryView: View {
         }
 
         if let paper = viewModel.papers.first(where: { $0.id == pendingPaperID }) {
-            pendingPaperLookupID = nil
-            appNavigation.consumePendingPaper(id: pendingPaperID)
-            openPaper(paper)
+            cancelPendingPaperLookup()
+            if openPaper(paper, buildOnOpen: appNavigation.pendingPaperBuildOnOpen) {
+                appNavigation.consumePendingPaper(id: pendingPaperID)
+            }
             return
         }
 
         guard !viewModel.isLoading, pendingPaperLookupID != pendingPaperID else { return }
+        cancelPendingPaperLookup()
         pendingPaperLookupID = pendingPaperID
+        let generation = pendingPaperLookupGeneration
 
-        Task { @MainActor in
+        pendingPaperLookupTask = Task { @MainActor in
             defer {
-                if pendingPaperLookupID == pendingPaperID {
+                if pendingPaperLookupGeneration == generation {
                     pendingPaperLookupID = nil
+                    pendingPaperLookupTask = nil
                 }
             }
 
             do {
                 let paper = try await ConvexService.shared.getPaper(id: pendingPaperID)
-                guard appNavigation.pendingPaperID == pendingPaperID else { return }
-                appNavigation.consumePendingPaper(id: pendingPaperID)
-                openPaper(paper)
+                guard !Task.isCancelled, pendingPaperLookupGeneration == generation,
+                      authManager.isAuthenticated, authManager.userID == accountID,
+                      appNavigation.selectedTab == .papers,
+                      appNavigation.pendingPaperID == pendingPaperID else { return }
+                if openPaper(paper, buildOnOpen: appNavigation.pendingPaperBuildOnOpen) {
+                    appNavigation.consumePendingPaper(id: pendingPaperID)
+                }
             } catch {
+                guard !Task.isCancelled, pendingPaperLookupGeneration == generation,
+                      authManager.isAuthenticated, authManager.userID == accountID,
+                      appNavigation.selectedTab == .papers,
+                      appNavigation.pendingPaperID == pendingPaperID else { return }
+                appNavigation.consumePendingPaper(id: pendingPaperID)
+                viewModel.toastMessage = ToastMessage(
+                    text: NetworkMonitor.shared.isConnected
+                        ? "Couldn’t open this paper. Please try again from your library or the notification."
+                        : "Connect to the internet to open this paper.",
+                    type: .error
+                )
                 #if DEBUG
                 print("GalleryView: Failed to resolve notification paper \(pendingPaperID): \(error)")
                 #endif
             }
         }
+    }
+
+    private func cancelPendingPaperLookup() {
+        pendingPaperLookupGeneration += 1
+        pendingPaperLookupTask?.cancel()
+        pendingPaperLookupTask = nil
+        pendingPaperLookupID = nil
+    }
+
+    private func cancelPaperOpening() {
+        paperOpenGeneration += 1
+        openPaperTask?.cancel()
+        openPaperTask = nil
+        openingPaperId = nil
+        cancelPendingPaperLookup()
     }
 }
 

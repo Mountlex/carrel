@@ -30,6 +30,7 @@ struct CarrelApp: App {
                 Task {
                     HapticManager.prepare()
                     await authManager.refreshSessionIfNeededOnAppActive()
+                    PushNotificationManager.shared.retryRegistrationIfNeeded()
                 }
             }
         }

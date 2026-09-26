@@ -5,7 +5,9 @@ struct PaperCard: View {
     var isSyncing: Bool = false
     var isOffline: Bool = false
     var isCached: Bool = false
+    var isPreviousVersionCached: Bool = false
     @ScaledMetric(relativeTo: .subheadline) private var titleLineHeight: CGFloat = 17
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -20,7 +22,7 @@ struct PaperCard: View {
                 )
                 .overlay(alignment: .topTrailing) {
                     // Show "available offline" indicator when offline and paper is cached
-                    if isOffline && isCached {
+                    if isOffline && (isCached || isPreviousVersionCached) {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.body)
                             .foregroundStyle(.white.opacity(0.9))
@@ -36,7 +38,7 @@ struct PaperCard: View {
                     Text(paper.title ?? "Untitled")
                         .font(.subheadline)
                         .fontWeight(.medium)
-                        .lineLimit(2)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                         .frame(minHeight: titleLineHeight * 2, alignment: .top)
                         .foregroundStyle(.primary)
 
@@ -46,7 +48,7 @@ struct PaperCard: View {
                         ProgressView()
                             .scaleEffect(0.5)
                             .padding(.top, 2)
-                            .accessibilityLabel("Syncing")
+                            .accessibilityLabel("Updating PDF")
                     } else {
                         Image(systemName: statusIcon)
                             .font(.caption2.weight(.semibold))
@@ -54,6 +56,12 @@ struct PaperCard: View {
                             .padding(.top, 2)
                             .accessibilityLabel(statusAccessibilityLabel)
                     }
+                }
+                if isOffline && !isCached && isPreviousVersionCached {
+                    Text("Previous PDF available offline")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(.horizontal, 12)
@@ -68,8 +76,9 @@ struct PaperCard: View {
     /// Accessibility label for the entire card
     private var accessibilityLabel: String {
         let title = paper.title ?? "Untitled"
-        let status = isSyncing ? "syncing" : statusAccessibilityLabel
-        let offlineAvailable = (isOffline && isCached) ? ", available offline" : ""
+        let status = isSyncing ? "updating PDF" : statusAccessibilityLabel
+        let offlineAvailable = (isOffline && isCached) ? ", available offline"
+            : (isOffline && isPreviousVersionCached ? ", previous PDF available offline" : "")
         return "\(title), \(status)\(offlineAvailable)"
     }
 

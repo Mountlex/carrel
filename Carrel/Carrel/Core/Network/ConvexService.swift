@@ -211,9 +211,9 @@ final class ConvexService: ObservableObject {
     }
 
     /// Build/sync a paper
-    func buildPaper(id: String, force: Bool = false) async throws {
+    func buildPaper(id: String, force: Bool = false) async throws -> PaperBuildResult {
         // sync:buildPaper is an action that triggers paper compilation
-        let _: EmptyResult? = try await client.action("sync:buildPaper", with: ["paperId": id, "force": force])
+        try await client.action("sync:buildPaper", with: ["paperId": id, "force": force])
     }
 
     /// Delete a paper

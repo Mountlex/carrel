@@ -8,7 +8,9 @@ final class RepositoryViewModel: SubscribableViewModel {
     typealias SubscriptionData = [Repository]
 
     private(set) var repositories: [Repository] = []
-    var isLoading = false
+    var subscriptionState: SubscriptionState = .loading
+    var subscriptionGeneration = 0
+    var isLoading: Bool { subscriptionState == .loading }
     var error: String?
 
     /// The current user's ID, needed for the repositories subscription
@@ -30,6 +32,7 @@ final class RepositoryViewModel: SubscribableViewModel {
 
     /// Default background refresh setting for repo default
     private(set) var backgroundRefreshDefault = true
+    private(set) var hasLoadedPreferences = false
 
     // MARK: - SubscribableViewModel
 
@@ -121,7 +124,7 @@ final class RepositoryViewModel: SubscribableViewModel {
             let result = try await ConvexService.shared.refreshRepository(id: repository.id)
 
             if result.skipped == true {
-                toastMessage = ToastMessage(text: "Already syncing", type: .info)
+                toastMessage = ToastMessage(text: "Already checking for updates", type: .info)
             } else if result.updated {
                 toastMessage = ToastMessage(text: "Repository updated", type: .success)
             } else {
@@ -130,7 +133,7 @@ final class RepositoryViewModel: SubscribableViewModel {
         } catch {
             let message = error.localizedDescription.contains("Rate limit")
                 ? "Rate limited, try later"
-                : "Failed to refresh"
+                : "Couldn’t check for updates"
             toastMessage = ToastMessage(text: message, type: .error)
         }
     }
@@ -170,24 +173,18 @@ final class RepositoryViewModel: SubscribableViewModel {
         }
     }
 
-    func loadNotificationPreferences() async {
+    func loadPreferences() async {
         do {
-            let preferences = try await ConvexService.shared.getNotificationPreferences()
+            async let preferencesRequest = ConvexService.shared.getNotificationPreferences()
+            async let userRequest = ConvexService.shared.getViewer()
+            let (preferences, user) = try await (preferencesRequest, userRequest)
+            try Task.checkCancellation()
             isBackgroundRefreshAllowed = preferences.backgroundSync
+            backgroundRefreshDefault = user?.backgroundRefreshDefault ?? true
+            hasLoadedPreferences = true
         } catch {
             #if DEBUG
             print("RepositoryViewModel: Failed to load notification preferences: \(error)")
-            #endif
-        }
-    }
-
-    func loadUserPreferences() async {
-        do {
-            let user = try await ConvexService.shared.getViewer()
-            backgroundRefreshDefault = user?.backgroundRefreshDefault ?? true
-        } catch {
-            #if DEBUG
-            print("RepositoryViewModel: Failed to load user preferences: \(error)")
             #endif
         }
     }

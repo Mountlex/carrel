@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 struct ContentView: View {
     @Environment(AuthManager.self) private var authManager
@@ -27,10 +28,14 @@ struct ContentView: View {
         .onChange(of: authManager.isAuthenticated) { _, isAuthenticated in
             PushNotificationManager.shared.setAuthenticated(isAuthenticated)
         }
+        .onReceive(ConvexService.shared.$isAuthenticated.removeDuplicates()) { isReady in
+            if isReady { PushNotificationManager.shared.retryRegistrationIfNeeded() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: .networkStatusChanged)) { notification in
             guard let isConnected = notification.object as? Bool, isConnected else { return }
             Task {
                 await authManager.refreshSessionIfNeededOnAppActive()
+                PushNotificationManager.shared.retryRegistrationIfNeeded()
             }
         }
     }

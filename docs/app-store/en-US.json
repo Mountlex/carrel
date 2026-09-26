@@ -1,0 +1,14 @@
+{
+  "name": "Carrel App",
+  "subtitle": "Your research papers, in sync",
+  "primaryCategory": "Productivity",
+  "version": "1.1.0",
+  "build": "7",
+  "promotionalText": "Keep your research papers close. Browse PDFs from your Git repositories, check for updates, and read cached papers offline.",
+  "description": "Keep your research papers together, wherever you work.\n\nCarrel connects your reading library to the Git repositories behind your papers. Connect GitHub, GitLab, or Overleaf through the Carrel website, then browse and read your tracked PDFs on iPhone and iPad.\n\nWith Carrel you can:\n• Browse paper previews and search your library.\n• Read PDFs and search within a document.\n• Check repository updates and paper build status.\n• Refresh tracked papers from the app.\n• Read cached papers when you are offline.\n• View build diagnostics when compilation needs attention.\n• Manage your account and notification preferences.\n\nA Carrel account is required. Connecting repositories and choosing files to track is available at carrelapp.com. Internet access is required for signing in, syncing, and opening papers that are not cached on your device.",
+  "keywords": "latex,pdf,github,gitlab,overleaf,research,papers,reader,academic,science",
+  "supportURL": "https://github.com/Mountlex/carrel/issues",
+  "marketingURL": "https://carrelapp.com",
+  "privacyPolicyURL": "https://carrelapp.com/privacy",
+  "copyright": "2026 Alexander Lindermayr"
+}

@@ -26,6 +26,7 @@ final class AddPaperFromRepoViewModel {
     private(set) var files: [RepositoryFile] = []
     private(set) var currentPath: String = ""
     private(set) var isLoadingFiles = false
+    private(set) var hasLoadedFiles = false
     private(set) var loadError: String?
 
     // Tracked files (already added)
@@ -56,12 +57,16 @@ final class AddPaperFromRepoViewModel {
     // MARK: - File Browser
 
     func loadFiles(path: String? = nil) async {
+        guard !Task.isCancelled else { return }
         let loadPath = path ?? currentPath
         loadRequestID += 1
         let requestID = loadRequestID
 
         isLoadingFiles = true
         loadError = nil
+        defer {
+            if requestID == loadRequestID { isLoadingFiles = false }
+        }
 
         do {
             // Fetch files on every navigation.
@@ -79,7 +84,7 @@ final class AddPaperFromRepoViewModel {
             let fetchedFiles = try await filesTask
 
             // Ignore stale responses from older requests (rapid folder navigation).
-            guard requestID == loadRequestID else { return }
+            guard !Task.isCancelled, requestID == loadRequestID else { return }
 
             if let trackedFiles {
                 trackedFilePaths = Set(trackedFiles.map { $0.filePath })
@@ -96,15 +101,17 @@ final class AddPaperFromRepoViewModel {
 
             // Filter to show only directories and selectable files (.tex, .pdf)
             files = sorted.filter { $0.isDirectory || $0.isSelectable }
+            hasLoadedFiles = true
         } catch {
-            guard requestID == loadRequestID else { return }
+            guard !Task.isCancelled, requestID == loadRequestID else { return }
             loadError = error.localizedDescription
             print("AddPaperFromRepoViewModel: Failed to load files: \(error)")
         }
+    }
 
-        if requestID == loadRequestID {
-            isLoadingFiles = false
-        }
+    func cancelLoading() {
+        loadRequestID += 1
+        isLoadingFiles = false
     }
 
     func navigateToFolder(_ folder: RepositoryFile) async {

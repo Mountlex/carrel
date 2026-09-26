@@ -1,0 +1,101 @@
+import Combine
+import Foundation
+import Testing
+@testable import Carrel
+
+@MainActor
+struct PaperDetailSubscriptionTests {
+    @Test func silentFirstSubscriptionShowsRecoveryWithoutDiscardingReadablePaper() async throws {
+        let saved = try paper(url: "https://example.com/saved.pdf")
+        var requests = 0
+        let model = PaperViewModel(paper: saved, subscribe: { _ in
+            requests += 1
+            return Empty<Paper, Error>(completeImmediately: false).eraseToAnyPublisher()
+        })
+        await model.runSubscription(
+            isReady: { true },
+            wait: { _ in throw CancellationError() },
+            initialValueDeadline: .milliseconds(20)
+        )
+
+        #expect(requests == 1)
+        #expect(model.subscriptionState.needsRecovery)
+        #expect(model.paper == saved)
+        #expect(model.error == nil, "Connection failures must not present a modal action error")
+    }
+
+    @Test func failedDetailSubscriptionRecoversAndCancellationRejectsLateUpdates() async throws {
+        let saved = try paper(url: "https://example.com/saved.pdf")
+        let updated = try paper(url: "https://example.com/updated.pdf")
+        let live = CurrentValueSubject<Paper, Error>(updated)
+        var requests = 0
+        let model = PaperViewModel(paper: saved, subscribe: { _ in
+            requests += 1
+            if requests == 1 {
+                return Fail(error: URLError(.networkConnectionLost) as Error).eraseToAnyPublisher()
+            }
+            return live.eraseToAnyPublisher()
+        })
+        let subscription = Task {
+            await model.runSubscription(isReady: { true }, wait: { _ in await Task.yield() })
+        }
+        defer { subscription.cancel() }
+        try await waitUntil { model.subscriptionState == .live }
+        #expect(requests == 2)
+        #expect(model.paper == updated)
+        #expect(model.error == nil)
+
+        subscription.cancel()
+        await subscription.value
+        live.send(saved)
+        for _ in 0..<10 { await Task.yield() }
+        #expect(model.paper == updated)
+    }
+
+    @Test func offlineDetailKeepsThePaperAndDoesNotStartANetworkSubscription() async throws {
+        let saved = try paper(url: "https://example.com/saved.pdf")
+        var requests = 0
+        let model = PaperViewModel(paper: saved, subscribe: { _ in
+            requests += 1
+            return Empty<Paper, Error>().eraseToAnyPublisher()
+        })
+        await model.runSubscription(isReady: { false }, wait: { _ in throw CancellationError() })
+        #expect(model.subscriptionState == .waitingForConnection)
+        #expect(model.paper == saved)
+        #expect(model.error == nil)
+        #expect(requests == 0)
+    }
+
+    @Test func dismissingAnInitialBuildSuppressesItsLateError() async throws {
+        let saved = try paper(url: "https://example.com/saved.pdf")
+        var pendingBuild: CheckedContinuation<PaperBuildResult, Error>?
+        let coordinator = PaperBuildCoordinator { _, _ in
+            try await withCheckedThrowingContinuation { pendingBuild = $0 }
+        }
+        let model = PaperViewModel(paper: saved, buildCoordinator: coordinator)
+        let build = Task { await model.build() }
+        try await waitUntil { pendingBuild != nil }
+        build.cancel()
+        pendingBuild?.resume(throwing: URLError(.networkConnectionLost))
+        await build.value
+
+        #expect(model.error == nil)
+        #expect(model.buildNotice == nil)
+        #expect(!model.isBuilding)
+    }
+
+    private func paper(url: String) throws -> Paper {
+        let json = try JSONSerialization.data(withJSONObject: [
+            "_id": "paper", "title": "Saved paper", "pdfUrl": url, "isUpToDate": true,
+        ])
+        return try JSONDecoder().decode(Paper.self, from: json)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<1_000 {
+            if condition() { return }
+            await Task.yield()
+        }
+        try #require(condition(), "The detail operation did not reach the expected state")
+    }
+}

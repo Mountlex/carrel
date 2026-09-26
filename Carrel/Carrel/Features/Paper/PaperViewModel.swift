@@ -1,18 +1,42 @@
 import Foundation
 import SwiftUI
+import Combine
 
 @Observable
 @MainActor
-final class PaperViewModel {
+final class PaperViewModel: SubscribableViewModel {
+    typealias SubscriptionData = Paper
     var paper: Paper
+    var subscriptionState: SubscriptionState = .loading
+    var subscriptionGeneration = 0
     private(set) var isLoading = false
     private(set) var error: String?
-    private(set) var isBuilding = false
+    var isBuilding: Bool {
+        paper.buildStatus == "building" || buildCoordinator.isBuilding(paperID: paper.id)
+    }
+    private(set) var buildNotice: String?
     private(set) var isTogglingPublic = false
-    private var buildTimeoutTask: Task<Void, Never>?
+    private let buildCoordinator: PaperBuildCoordinator
+    private let subscribe: @MainActor (String) -> AnyPublisher<Paper, Error>
 
-    init(paper: Paper) {
+    init(
+        paper: Paper,
+        buildCoordinator: PaperBuildCoordinator = .shared,
+        subscribe: (@MainActor (String) -> AnyPublisher<Paper, Error>)? = nil
+    ) {
         self.paper = paper
+        self.buildCoordinator = buildCoordinator
+        self.subscribe = subscribe ?? { id in
+            ConvexService.shared.subscribeToPaper(id: id).mapError { $0 as Error }.eraseToAnyPublisher()
+        }
+    }
+
+    func createSubscriptionPublisher() -> AnyPublisher<Paper, Error> {
+        subscribe(paper.id)
+    }
+
+    func handleSubscriptionData(_ data: Paper) {
+        onPaperUpdate(data)
     }
 
     func refresh() async {
@@ -27,50 +51,33 @@ final class PaperViewModel {
     }
 
     func build(force: Bool = false) async {
-        isBuilding = true
-        buildTimeoutTask?.cancel()
-        buildTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(30))
-            await MainActor.run {
-                guard let self else { return }
-                if self.isBuilding && self.paper.buildStatus != "building" {
-                    self.isBuilding = false
-                }
-            }
-        }
-
+        buildNotice = nil
         do {
-            try await ConvexService.shared.buildPaper(id: paper.id, force: force)
+            let outcome = try await buildCoordinator.build(
+                paperID: paper.id,
+                force: force,
+                isAlreadyBuilding: paper.buildStatus == "building"
+            )
+            if let message = outcome.failureMessage {
+                error = message
+                HapticManager.buildError()
+            } else {
+                buildNotice = outcome.notice
+                if outcome == .updated { HapticManager.buildSuccess() }
+            }
         } catch {
+            guard !Task.isCancelled, !(error is CancellationError) else { return }
             self.error = error.localizedDescription
-            isBuilding = false
-            buildTimeoutTask?.cancel()
-            buildTimeoutTask = nil
+            HapticManager.buildError()
         }
-        // Note: isBuilding will be set to false by the subscription in the view
     }
 
     func onPaperUpdate(_ updatedPaper: Paper) {
         paper = updatedPaper
-        buildTimeoutTask?.cancel()
-        buildTimeoutTask = nil
+    }
 
-        // Check if build completed
-        if updatedPaper.buildStatus != "building" && updatedPaper.compilationProgress == nil {
-            if isBuilding {
-                isBuilding = false
-
-                // Trigger haptic based on final status
-                switch updatedPaper.status {
-                case .synced:
-                    HapticManager.buildSuccess()
-                case .error:
-                    HapticManager.buildError()
-                default:
-                    break
-                }
-            }
-        }
+    func clearBuildNotice() {
+        buildNotice = nil
     }
 
     func updateMetadata(title: String?) async -> Bool {

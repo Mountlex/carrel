@@ -1,12 +1,26 @@
 import Combine
 import Foundation
 
-/// Runs inside a SwiftUI `.task`, so leaving the view cancels setup and live updates.
+nonisolated enum SubscriptionState: Equatable, Sendable {
+    case loading
+    case waitingForConnection
+    case live
+    case retrying(String)
+
+    var needsRecovery: Bool {
+        switch self {
+        case .waitingForConnection, .retrying: true
+        case .loading, .live: false
+        }
+    }
+}
+
+/// Runs inside a SwiftUI task. Connection failures never replace action errors or saved content.
 @MainActor
 protocol SubscribableViewModel: AnyObject {
     associatedtype SubscriptionData
-    var isLoading: Bool { get set }
-    var error: String? { get set }
+    var subscriptionState: SubscriptionState { get set }
+    var subscriptionGeneration: Int { get set }
     func setupBeforeSubscription() async throws
     func createSubscriptionPublisher() -> AnyPublisher<SubscriptionData, Error>
     func handleSubscriptionData(_ data: SubscriptionData)
@@ -15,31 +29,70 @@ protocol SubscribableViewModel: AnyObject {
 extension SubscribableViewModel {
     func setupBeforeSubscription() async throws {}
 
-    func runSubscription() async {
-        defer { isLoading = false }
-        while !Task.isCancelled {
-            // Preserve the offline snapshot until the connection has authenticated.
-            guard NetworkMonitor.shared.isConnected, ConvexService.shared.isAuthenticated else {
-                isLoading = false
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+    func runSubscription(
+        isReady: @escaping @MainActor () -> Bool = {
+            NetworkMonitor.shared.isConnected && ConvexService.shared.isAuthenticated
+        },
+        wait: @escaping @MainActor (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        },
+        initialValueDeadline: DispatchQueue.SchedulerTimeType.Stride = .seconds(15)
+    ) async {
+        guard !Task.isCancelled else { return }
+        subscriptionGeneration += 1
+        let generation = subscriptionGeneration
+        while !Task.isCancelled && generation == subscriptionGeneration {
+            guard isReady() else {
+                subscriptionState = .waitingForConnection
+                do { try await wait(.seconds(1)) } catch { return }
                 continue
             }
-            isLoading = true
+            if !subscriptionState.needsRecovery { subscriptionState = .loading }
             do {
                 try await setupBeforeSubscription()
                 try Task.checkCancellation()
-                for try await data in createSubscriptionPublisher().values {
+                guard generation == subscriptionGeneration else { return }
+                for try await data in withInitialValueDeadline(createSubscriptionPublisher(), after: initialValueDeadline).values {
                     try Task.checkCancellation()
+                    guard generation == subscriptionGeneration else { return }
                     handleSubscriptionData(data)
-                    isLoading = false
-                    error = nil
+                    subscriptionState = .live
                 }
+                guard !Task.isCancelled, generation == subscriptionGeneration else { return }
+                subscriptionState = .retrying("The live connection ended.")
             } catch {
-                guard !Task.isCancelled else { return }
-                self.error = error.localizedDescription
+                guard !Task.isCancelled, generation == subscriptionGeneration else { return }
+                subscriptionState = .retrying(error.localizedDescription)
             }
-            isLoading = false
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            do { try await wait(.seconds(5)) } catch { return }
         }
     }
+}
+
+/// Time out a silent initial subscription without timing out a healthy idle one.
+func withInitialValueDeadline<Value>(
+    _ publisher: AnyPublisher<Value, Error>,
+    after interval: DispatchQueue.SchedulerTimeType.Stride = .seconds(15)
+) -> AnyPublisher<Value, Error> {
+    Deferred {
+        let receivedValue = CurrentValueSubject<Bool, Never>(false)
+        let deadline = Just(())
+            .delay(for: interval, scheduler: DispatchQueue.main)
+            .tryMap { _ -> Value in throw InitialSubscriptionTimeout() }
+            .prefix(untilOutputFrom: receivedValue.filter { $0 })
+        return publisher
+            // Convex emits from its native callback queue; these closures inherit MainActor.
+            .receive(on: DispatchQueue.main)
+            .handleEvents(
+                receiveOutput: { _ in receivedValue.send(true) },
+                receiveCompletion: { _ in receivedValue.send(true) }
+            )
+            .merge(with: deadline)
+            .eraseToAnyPublisher()
+    }
+    .eraseToAnyPublisher()
+}
+
+private struct InitialSubscriptionTimeout: LocalizedError {
+    var errorDescription: String? { "The connection took too long to return your content." }
 }

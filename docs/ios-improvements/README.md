@@ -1,5 +1,7 @@
 **iOS improvements — 12 September 2026**
 
+For the latest changes, see the [24 September reliability and full-screen iPad reader update](reliability-2026-09-24.md) and the [23 September reliability and polish update](polish-2026-09-23.md).
+
 This implements the main accessibility, account, offline, and reliability findings from the [initial review](../ios-review-2026-09-12.md). The changes are local and require a coordinated release of the backend, website, and iOS app.
 
 - The app and test targets now use Swift 6 with complete concurrency checking. Convex Swift is updated from 0.7.0 to 0.8.1. The deployment minimum remains iOS 26.2. The SDK boundary uses `@preconcurrency import` because Convex's client reference types do not declare Sendable; app access is confined to MainActor and authentication operations are serialized.

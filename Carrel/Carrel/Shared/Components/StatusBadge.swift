@@ -43,7 +43,7 @@ struct StatusBadge: View {
     private var statusText: String {
         switch status {
         case .synced:
-            return "Synced"
+            return "Up to date"
         case .pending:
             return "Pending"
         case .building:

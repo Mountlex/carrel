@@ -5,7 +5,9 @@ struct RepositoryListView: View {
     @State private var repositoryToDelete: Repository?
     @State private var selectedRepository: Repository?
     @State private var repositoryForSettings: Repository?
-    @State private var hasLoadedAuxiliaryData = false
+    @State private var retryRequest = 0
+    @State private var preferencesReloadRequest = 0
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         repositoryListContent(viewModel: viewModel)
@@ -21,15 +23,22 @@ struct RepositoryListView: View {
                     backgroundRefreshDefault: viewModel.backgroundRefreshDefault,
                     isBackgroundRefreshAllowed: viewModel.isBackgroundRefreshAllowed
                 )
-                .presentationDetents([.medium])
+                .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                 .presentationDragIndicator(.visible)
             }
-            .task {
-                guard !hasLoadedAuxiliaryData else { return }
-                hasLoadedAuxiliaryData = true
-                async let notificationTask: Void = viewModel.loadNotificationPreferences()
-                async let userTask: Void = viewModel.loadUserPreferences()
-                _ = await (notificationTask, userTask)
+            .task(id: preferencesReloadRequest) {
+                await viewModel.loadPreferences()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .accountPreferencesChanged)) { _ in
+                preferencesReloadRequest += 1
+            }
+            .onChange(of: viewModel.subscriptionState) { _, state in
+                if state == .live && !viewModel.hasLoadedPreferences { preferencesReloadRequest += 1 }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !viewModel.repositories.isEmpty && viewModel.subscriptionState.needsRecovery {
+                    ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true, retry: retry)
+                }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -56,7 +65,7 @@ struct RepositoryListView: View {
                     .accessibilityHint("Check all repositories for updates")
                 }
             }
-            .manageSubscription(viewModel)
+            .task(id: retryRequest) { await viewModel.runSubscription() }
             .confirmationDialog(
                 "Delete Repository?",
                 isPresented: .init(
@@ -94,11 +103,16 @@ struct RepositoryListView: View {
 
     @ViewBuilder
     private func repositoryListContent(viewModel: RepositoryViewModel) -> some View {
-        if viewModel.repositories.isEmpty && !viewModel.isLoading {
+        if viewModel.repositories.isEmpty && viewModel.isLoading {
+            ProgressView("Loading repositories…")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if viewModel.repositories.isEmpty && viewModel.subscriptionState.needsRecovery {
+            ConnectionStatusView(state: viewModel.subscriptionState, retry: retry)
+        } else if viewModel.repositories.isEmpty {
             emptyState
         } else {
             VStack(spacing: 8) {
-                if !viewModel.isBackgroundRefreshAllowed {
+                if viewModel.hasLoadedPreferences && !viewModel.isBackgroundRefreshAllowed {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "clock.badge.xmark")
                             .foregroundStyle(.orange)
@@ -114,7 +128,7 @@ struct RepositoryListView: View {
                     ForEach(viewModel.repositories) { repository in
                         let isRepoEnabled = repository.backgroundRefreshEnabled == true
                             || (repository.backgroundRefreshEnabled == nil && viewModel.backgroundRefreshDefault)
-                        let isBackgroundRefreshActive = viewModel.isBackgroundRefreshAllowed && isRepoEnabled
+                        let isBackgroundRefreshActive = viewModel.hasLoadedPreferences && viewModel.isBackgroundRefreshAllowed && isRepoEnabled
                         RepositoryCard(
                             repository: repository,
                             isRefreshing: viewModel.refreshingRepoId == repository.id,
@@ -123,14 +137,13 @@ struct RepositoryListView: View {
                                 let latest = viewModel.repositories.first(where: { $0.id == repository.id })
                                     ?? repository
                                 repositoryForSettings = latest
+                            },
+                            onOpen: {
+                                selectedRepository = viewModel.repositories.first(where: { $0.id == repository.id })
+                                    ?? repository
                             }
                         )
                         .padding(.horizontal, 16)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            selectedRepository = viewModel.repositories.first(where: { $0.id == repository.id })
-                                ?? repository
-                        }
                         .accessibilityIdentifier("repository_card_\(repository.id)")
                         .listRowSeparator(.hidden)
                         .listRowBackground(Color.clear)
@@ -141,7 +154,7 @@ struct RepositoryListView: View {
                                     await viewModel.refreshRepository(repository)
                                 }
                             } label: {
-                                Label("Update", systemImage: "arrow.clockwise")
+                                Label("Check for Updates", systemImage: "arrow.clockwise")
                             }
                             .tint(GlassTheme.warning)
                         }
@@ -172,7 +185,13 @@ struct RepositoryListView: View {
         } actions: {
             Link("Add Repository", destination: AuthManager.siteURL.appendingPathComponent("repositories"))
                 .buttonStyle(.borderedProminent)
+                .foregroundStyle(GlassTheme.onAccent)
         }
+    }
+
+    private func retry() {
+        retryRequest += 1
+        preferencesReloadRequest += 1
     }
 }
 

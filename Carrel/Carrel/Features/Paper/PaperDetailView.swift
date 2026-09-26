@@ -1,5 +1,4 @@
 import SwiftUI
-import PDFKit
 import Combine
 
 struct PaperDetailView: View {
@@ -10,15 +9,27 @@ struct PaperDetailView: View {
     @State private var isPreparingShare = false
     @State private var showingBuildDetails = false
     @State private var findRequest = 0
-    @State private var pdfLoadError: String?
     @State private var toastMessage: ToastMessage?
     @State private var shareError: String?
-    @State private var pdfReloadToken = 0
     @State private var isPaperCached = false
+    @State private var displayedPDFURL: URL?
+    @State private var subscriptionRetry = 0
+    @State private var hasStartedInitialBuild = false
+    @ObservedObject private var convexService = ConvexService.shared
+    private let buildOnOpen: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(paper: Paper) {
+    init(paper: Paper, buildOnOpen: Bool = false) {
         _viewModel = State(initialValue: PaperViewModel(paper: paper))
+        self.buildOnOpen = buildOnOpen
+    }
+
+    private struct SubscriptionRequest: Equatable {
+        let retry: Int
+        let isConnected: Bool
+        let isAuthenticated: Bool
     }
 
     private func copyShareLink() {
@@ -29,8 +40,7 @@ struct PaperDetailView: View {
     }
 
     private func prepareShareFile() async {
-        guard let pdfUrlString = viewModel.paper.pdfUrl,
-              let pdfUrl = URL(string: pdfUrlString) else { return }
+        guard let pdfUrl = displayedPDFURL ?? viewModel.paper.pdfUrl.flatMap({ URL(string: $0) }) else { return }
 
         isPreparingShare = true
         defer { isPreparingShare = false }
@@ -63,6 +73,11 @@ struct PaperDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if viewModel.subscriptionState.needsRecovery {
+                ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true) {
+                    subscriptionRetry += 1
+                }
+            }
             // PDF Viewer
             pdfViewer
                 .frame(maxHeight: .infinity)
@@ -135,8 +150,9 @@ struct PaperDetailView: View {
                             await viewModel.build()
                         }
                     } label: {
-                        Label("Sync", systemImage: "arrow.clockwise")
+                        Label("Update PDF", systemImage: "arrow.clockwise")
                     }
+                    .disabled(viewModel.isBuilding)
 
                     Button {
                         HapticManager.impact(.medium)
@@ -144,8 +160,9 @@ struct PaperDetailView: View {
                             await viewModel.build(force: true)
                         }
                     } label: {
-                        Label("Force Rebuild", systemImage: "hammer")
+                        Label("Rebuild PDF", systemImage: "hammer")
                     }
+                    .disabled(viewModel.isBuilding)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -198,58 +215,41 @@ struct PaperDetailView: View {
             ToastContainer(message: $toastMessage)
                 .padding(.top, 8)
         }
+        .task(id: SubscriptionRequest(
+            retry: subscriptionRetry,
+            isConnected: NetworkMonitor.shared.isConnected,
+            isAuthenticated: convexService.isAuthenticated
+        )) {
+            await viewModel.runSubscription()
+        }
         .task {
-            await startSubscription()
+            guard buildOnOpen, !hasStartedInitialBuild, !Task.isCancelled else { return }
+            hasStartedInitialBuild = true
+            await viewModel.build()
         }
         .task(id: viewModel.paper.pdfUrl) {
             await refreshPaperCacheState()
         }
-    }
-
-    private func startSubscription() async {
-        while !Task.isCancelled {
-            guard NetworkMonitor.shared.isConnected, ConvexService.shared.isAuthenticated else {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                continue
-            }
-            do {
-                for try await paper in ConvexService.shared.subscribeToPaper(id: viewModel.paper.id).values {
-                    try Task.checkCancellation()
-                    viewModel.onPaperUpdate(paper)
-                }
-            } catch { if Task.isCancelled { return } }
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        .onChange(of: viewModel.buildNotice) { _, notice in
+            guard let notice else { return }
+            toastMessage = ToastMessage(text: notice, type: .info)
+            viewModel.clearBuildNotice()
         }
     }
 
     @ViewBuilder
     private var pdfViewer: some View {
         if let pdfUrl = viewModel.paper.pdfUrl, let url = URL(string: pdfUrl) {
-            PDFViewerWithOfflineCheck(
+            PDFReaderView(
+                paperID: viewModel.paper.id,
                 url: url,
-                reloadToken: pdfReloadToken,
+                revision: viewModel.paper.updatedAt,
                 findRequest: findRequest,
-                onError: { error in
-                    pdfLoadError = error
-                },
-                onLoaded: {
-                    isPaperCached = true
+                onLoaded: { loadedURL in
+                    displayedPDFURL = loadedURL
+                    isPaperCached = loadedURL.absoluteString == viewModel.paper.pdfUrl
                 }
             )
-            .alert("PDF Error", isPresented: Binding(get: { pdfLoadError != nil }, set: { if !$0 { pdfLoadError = nil } })) {
-                Button("Retry") {
-                    pdfLoadError = nil
-                    Task {
-                        await PDFCache.shared.invalidate(url: url)
-                        pdfReloadToken += 1
-                    }
-                }
-                Button("OK") {
-                    pdfLoadError = nil
-                }
-            } message: {
-                Text(pdfLoadError ?? "Failed to load PDF")
-            }
         } else {
             ContentUnavailableView {
                 Label("No PDF", systemImage: "doc.text.fill")
@@ -263,27 +263,33 @@ struct PaperDetailView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .foregroundStyle(GlassTheme.onAccent)
+                .disabled(viewModel.isBuilding)
             }
         }
     }
 
     private var infoPanel: some View {
         return VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            let headerLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(alignment: .top, spacing: 12))
+            headerLayout {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         Text(viewModel.paper.title ?? "Untitled")
                             .font(.headline)
+                            .fixedSize(horizontal: false, vertical: true)
 
                         if viewModel.paper.isPublic {
                             Image(systemName: "globe")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .accessibilityLabel("Public paper")
                         }
                     }
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if viewModel.isBuilding || viewModel.paper.buildStatus == "building" {
                     HStack(spacing: 8) {
@@ -292,7 +298,7 @@ struct PaperDetailView: View {
                         Text(viewModel.paper.compilationProgress ?? "Building...")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } else {
                     // Use the rich status indicator for detail view
@@ -311,25 +317,29 @@ struct PaperDetailView: View {
 
             // Last commit info
             if viewModel.paper.lastAffectedCommitTime != nil || viewModel.paper.lastAffectedCommitAuthor != nil {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-
-                    if let commitTime = viewModel.paper.lastAffectedCommitTime {
-                        Text(commitTime.relativeFormatted)
-                            .font(.caption)
+                let commitLayout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                    : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                commitLayout {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+
+                        if let commitTime = viewModel.paper.lastAffectedCommitTime {
+                            Text(commitTime.relativeFormatted)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     if let author = viewModel.paper.lastAffectedCommitAuthor {
                         Text("by \(author)")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-
-                    Spacer()
                 }
             }
         }
@@ -342,157 +352,22 @@ struct PaperDetailView: View {
                 .frame(height: 0.8)
             .allowsHitTesting(false)
         }
-        .animation(GlassTheme.quickMotion, value: viewModel.paper.status)
-        .animation(GlassTheme.quickMotion, value: isPaperCached)
+        .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: viewModel.paper.status)
+        .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: isPaperCached)
     }
 
     private func refreshPaperCacheState() async {
+        if let displayedPDFURL {
+            isPaperCached = displayedPDFURL.absoluteString == viewModel.paper.pdfUrl
+            return
+        }
         guard let pdfUrlString = viewModel.paper.pdfUrl, let pdfUrl = URL(string: pdfUrlString) else {
             isPaperCached = false
             return
         }
-        isPaperCached = await PDFCache.shared.isCached(url: pdfUrl)
-    }
-}
-
-/// Wrapper that checks offline status before showing PDF
-struct PDFViewerWithOfflineCheck: View {
-    let url: URL
-    let reloadToken: Int
-    let findRequest: Int
-    var onError: ((String) -> Void)?
-    var onLoaded: (() -> Void)?
-
-    @State private var showOfflineMessage = false
-    @State private var networkReloadToken = 0
-
-    var body: some View {
-        Group {
-            if showOfflineMessage {
-                // Offline and not cached
-                ContentUnavailableView {
-                    Label("Not Available Offline", systemImage: "wifi.slash")
-                } description: {
-                    Text("This PDF hasn't been downloaded yet. Connect to the internet to view it.")
-                }
-            } else {
-                // Show the PDF viewer - it will call onError if offline and not cached
-                PDFViewerContainer(
-                    url: url,
-                    reloadToken: reloadToken + networkReloadToken,
-                    findRequest: findRequest,
-                    onError: { error in
-                        // Check if this is a network error while offline
-                        if !NetworkMonitor.shared.isConnected {
-                            showOfflineMessage = true
-                        } else {
-                            onError?(error)
-                        }
-                    },
-                    onLoaded: {
-                        onLoaded?()
-                    }
-                )
-            }
-        }
-        .task {
-            // Pre-check: if offline and not cached, show message immediately
-            let isOffline = !NetworkMonitor.shared.isConnected
-            if isOffline {
-                let isCached = await PDFCache.shared.isCached(url: url)
-                if !isCached {
-                    showOfflineMessage = true
-                }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .networkStatusChanged)) { notification in
-            guard let isConnected = notification.object as? Bool else { return }
-            Task { @MainActor in
-                if isConnected {
-                    showOfflineMessage = false
-                    networkReloadToken += 1
-                } else {
-                    let isCached = await PDFCache.shared.isCached(url: url)
-                    showOfflineMessage = !isCached
-                }
-            }
-        }
-    }
-}
-
-struct PDFViewerContainer: UIViewRepresentable {
-    let url: URL
-    let reloadToken: Int
-    let findRequest: Int
-    var onError: ((String) -> Void)?
-    var onLoaded: (() -> Void)?
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
-
-    func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
-        pdfView.isFindInteractionEnabled = true
-        pdfView.autoScales = true
-        pdfView.displayMode = .singlePageContinuous
-        pdfView.displayDirection = .vertical
-        return pdfView
-    }
-
-    func updateUIView(_ pdfView: PDFView, context: Context) {
-        if findRequest != context.coordinator.lastFindRequest {
-            context.coordinator.lastFindRequest = findRequest
-            pdfView.findInteraction.presentFindNavigator(showingReplace: false)
-        }
-        if context.coordinator.lastLoadedURL == url && context.coordinator.lastReloadToken == reloadToken {
-            return
-        }
-        context.coordinator.lastLoadedURL = url
-        context.coordinator.lastReloadToken = reloadToken
-
-        // Cancel any existing load task
-        context.coordinator.loadTask?.cancel()
-
-        let errorHandler = onError
-        let loadedHandler = onLoaded
-        // Start new load task
-        context.coordinator.loadTask = Task {
-            do {
-                guard !Task.isCancelled else { return }
-                let data = try await PDFCache.shared.fetchPDF(from: url)
-                guard !Task.isCancelled else { return }
-                if let document = PDFDocument(data: data) {
-                    await MainActor.run {
-                        guard !Task.isCancelled else { return }
-                        pdfView.document = document
-                        loadedHandler?()
-                    }
-                } else {
-                    await MainActor.run {
-                        errorHandler?("Unable to open PDF. The file may be corrupted.")
-                    }
-                }
-            } catch {
-                if !Task.isCancelled {
-                    await MainActor.run {
-                        errorHandler?(error.localizedDescription)
-                    }
-                }
-            }
-        }
-    }
-
-    static func dismantleUIView(_ pdfView: PDFView, coordinator: Coordinator) {
-        coordinator.loadTask?.cancel()
-        coordinator.loadTask = nil
-    }
-
-    class Coordinator {
-        var lastFindRequest = 0
-        var loadTask: Task<Void, Never>?
-        var lastLoadedURL: URL?
-        var lastReloadToken: Int?
+        let isCached = await PDFCache.shared.isCached(url: pdfUrl)
+        guard !Task.isCancelled, viewModel.paper.pdfUrl == pdfUrlString else { return }
+        isPaperCached = isCached
     }
 }
 

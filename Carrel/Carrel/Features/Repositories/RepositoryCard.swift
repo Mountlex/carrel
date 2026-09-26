@@ -5,24 +5,53 @@ struct RepositoryCard: View {
     var isRefreshing: Bool = false
     var showsBackgroundRefreshBadge: Bool = true
     var onOpenSettings: (() -> Void)? = nil
+    var onOpen: (() -> Void)? = nil
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @ScaledMetric(relativeTo: .title3) private var providerIconWidth: CGFloat = 28
 
     var body: some View {
+        ZStack(alignment: .topTrailing) {
+            if let onOpen {
+                Button(action: onOpen) { cardContent }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityHint("View papers and add tracked files")
+            } else {
+                cardContent
+            }
+            if let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.capsuleLiquidGlass)
+                .accessibilityLabel("Settings for \(repository.name)")
+                .padding(16)
+            }
+        }
+    }
+
+    private var cardContent: some View {
         VStack(alignment: .leading, spacing: 12) {
             // Header: Provider icon and name
             HStack(spacing: 10) {
                 Image(systemName: repository.provider.iconName)
                     .font(.title3)
                     .foregroundStyle(.secondary)
-                    .frame(width: 28)
+                    .frame(width: providerIconWidth)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(repository.name)
                         .font(.headline)
-                        .lineLimit(1)
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                     Text(repository.provider.displayName)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(metadataColor)
                 }
 
                 Spacer()
@@ -34,21 +63,17 @@ struct RepositoryCard: View {
                     statusDot
                 }
 
-                if let onOpenSettings {
-                    Button(action: onOpenSettings) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                    }
-                    .buttonStyle(.capsuleLiquidGlass)
-                    .accessibilityLabel("Repository settings")
+                if onOpenSettings != nil {
+                    Color.clear.frame(width: 44, height: 44)
+                        .accessibilityHidden(true)
                 }
             }
 
             // Stats row
-            HStack(spacing: 16) {
+            let statsLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 16))
+            statsLayout {
                 // Paper count
                 Label {
                     Text("\(repository.paperCount)")
@@ -57,7 +82,7 @@ struct RepositoryCard: View {
                     Image(systemName: "doc.text")
                 }
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(metadataColor)
 
                 // Error count (if any)
                 if repository.papersWithErrors > 0 {
@@ -74,30 +99,34 @@ struct RepositoryCard: View {
                 if showsBackgroundRefreshBadge {
                     Label("Background", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(metadataColor)
                 }
 
-                Spacer()
+                if !dynamicTypeSize.isAccessibilitySize { Spacer() }
 
                 // Latest commit time
                 if let lastCommitTime = repository.lastCommitTime {
                     HStack(spacing: 4) {
                         Image(systemName: "clock")
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(metadataColor)
                         Text(lastCommitTime.relativeFormatted)
                             .monospacedDigit()
                     }
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(metadataColor)
                 }
             }
         }
         .padding(16)
         .modifier(GlassCardSurface())
-        .accessibilityElement(children: onOpenSettings == nil ? .combine : .contain)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
-        .accessibilityHint("Double tap to view papers and add tracked files")
+    }
+
+    private var metadataColor: Color {
+        colorSchemeContrast == .increased ? .primary : .secondary
     }
 
     /// Accessibility label for the entire card
@@ -111,7 +140,7 @@ struct RepositoryCard: View {
         }
 
         if isRefreshing {
-            components.append("refreshing")
+            components.append("checking for updates")
         } else {
             components.append(statusAccessibilityLabel)
         }
@@ -122,26 +151,35 @@ struct RepositoryCard: View {
     /// Accessibility label for the status
     private var statusAccessibilityLabel: String {
         if repository.syncStatus == .error {
-            return "sync error"
+            return "repository check failed"
         }
 
         switch repository.paperSyncStatus {
         case .inSync:
-            return "all papers synced"
+            return "all papers up to date"
         case .needsSync:
-            return "some papers need sync"
+            return "changes available"
         case .neverSynced:
-            return "never synced"
+            return "not checked yet"
         case .noPapers:
             return "no papers tracked"
         }
     }
 
     private var statusDot: some View {
-        Circle()
-            .fill(statusColor)
-            .frame(width: 10, height: 10)
+        Image(systemName: statusSymbol)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(statusColor)
             .accessibilityLabel(statusAccessibilityLabel)
+    }
+
+    private var statusSymbol: String {
+        if repository.syncStatus == .error { return "exclamationmark.triangle.fill" }
+        switch repository.paperSyncStatus {
+        case .inSync: return "checkmark.circle.fill"
+        case .needsSync: return "arrow.triangle.2.circlepath"
+        case .neverSynced, .noPapers: return "circle.dashed"
+        }
     }
 
     private var statusColor: Color {

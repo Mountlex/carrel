@@ -19,14 +19,16 @@ extension PaperStatus {
     func accessibilityLabel(showsDownloadedIndicator: Bool = false) -> String {
         switch self {
         case .synced:
-            return showsDownloadedIndicator ? "downloaded" : "up to date"
+            return showsDownloadedIndicator ? "up to date, downloaded" : "up to date"
         case .pending:
-            return "needs sync"
+            return "changes available"
         case .building:
             return "building"
         case .error:
             return "error"
-        case .uploaded, .unknown:
+        case .uploaded:
+            return "uploaded"
+        case .unknown:
             return "status unknown"
         }
     }
@@ -62,22 +64,16 @@ struct PaperStatusIndicator: View {
         case .building:
             return paper.compilationProgress ?? "Compiling..."
         case .synced:
-            if let commitTime = paper.lastAffectedCommitTime {
-                return commitTime.relativeFormatted
-            }
             return "Up to date"
         case .pending:
-            if let commitTime = paper.lastAffectedCommitTime {
-                return commitTime.relativeFormatted
-            }
-            return "Needs sync"
+            return "Changes available"
         case .error:
             if let error = paper.lastSyncError {
                 if error.contains("not found") {
                     return "File missing"
                 }
             }
-            return "Sync failed"
+            return "Update failed"
         case .uploaded:
             return "Uploaded"
         case .unknown:
