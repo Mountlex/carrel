@@ -327,6 +327,7 @@ app.post("/compile-from-git", rateLimit, async (req, res) => {
           path.join(targetDir, `${targetName}.fls`),
         ]));
         let flsPath = null;
+        let flsParsed = false;
         for (const candidate of flsCandidates) {
           if (await pathExists(candidate)) {
             flsPath = candidate;
@@ -383,6 +384,7 @@ app.post("/compile-from-git", rateLimit, async (req, res) => {
               }
             }
           }
+          flsParsed = true;
         } catch {
           // .fls file might not exist
           req.log.warn("No .fls file found; dependency list may be incomplete");
@@ -485,7 +487,7 @@ app.post("/compile-from-git", rateLimit, async (req, res) => {
         checkJob();
         res.setHeader("Content-Type", "application/pdf");
         res.setHeader("Content-Length", pdfBuffer.length);
-        const headers = metadataHeaders(Array.from(deps), dependencyHashes);
+        const headers = metadataHeaders(Array.from(deps), dependencyHashes, { complete: flsParsed });
         for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
         if (!headers["X-Dependency-Hashes"]) req.log.warn("Build metadata omitted to fit HTTP header limits");
         res.send(pdfBuffer);

@@ -61,41 +61,6 @@ export function PaperStatusIndicator({
     );
   }
 
-  // Up to date
-  if (isUpToDate === true) {
-    return (
-      <span
-        className="flex shrink-0 items-center gap-0.5 text-success-600"
-        title={`Up to date - committed ${formatRelativeTime(lastTime)}`}
-      >
-        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
-        </svg>
-        <span className="text-[10px]">{formatRelativeTime(lastTime)}</span>
-      </span>
-    );
-  }
-
-  // Needs sync (no error)
-  if (isUpToDate === false && !lastSyncError) {
-    return (
-      <span
-        className="flex shrink-0 items-center gap-0.5 text-warning-600"
-        title={`New commit available - committed ${formatRelativeTime(lastTime)}`}
-      >
-        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={2}
-            d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-          />
-        </svg>
-        <span className="text-[10px]">{formatRelativeTime(lastTime)}</span>
-      </span>
-    );
-  }
-
   // Error state
   if (lastSyncError) {
     // Check if the error indicates the source file was deleted
@@ -122,6 +87,41 @@ export function PaperStatusIndicator({
               ? "Compilation failed"
               : "Sync failed"}
         </span>
+      </span>
+    );
+  }
+
+  // Up to date
+  if (isUpToDate === true) {
+    return (
+      <span
+        className="flex shrink-0 items-center gap-0.5 text-success-600"
+        title={`Up to date - committed ${formatRelativeTime(lastTime)}`}
+      >
+        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
+        </svg>
+        <span className="text-[10px]">{formatRelativeTime(lastTime)}</span>
+      </span>
+    );
+  }
+
+  // Needs sync
+  if (isUpToDate === false) {
+    return (
+      <span
+        className="flex shrink-0 items-center gap-0.5 text-warning-600"
+        title={`New commit available - committed ${formatRelativeTime(lastTime)}`}
+      >
+        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+          <path
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeWidth={2}
+            d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+          />
+        </svg>
+        <span className="text-[10px]">{formatRelativeTime(lastTime)}</span>
       </span>
     );
   }

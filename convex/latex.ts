@@ -224,12 +224,14 @@ export const compileLatexInternal = internalAction({
 
       // Get dependencies from X-Dependencies header (parsed from .fls file by latex-service)
       let finalDependencies: string[] = [];
+      let dependenciesComplete = false;
       const depsHeader = pdfResponse.headers.get("X-Dependencies");
       if (depsHeader) {
         try {
           const parsed: unknown = JSON.parse(depsHeader);
           if (Array.isArray(parsed)) {
             finalDependencies = [...new Set(parsed.filter((path): path is string => typeof path === "string"))];
+            dependenciesComplete = pdfResponse.headers.get("X-Dependencies-Complete") === "1";
           }
           console.log(`Detected ${finalDependencies.length} dependencies from .fls`);
         } catch {
@@ -272,6 +274,7 @@ export const compileLatexInternal = internalAction({
         size: pdfBuffer.byteLength,
         dependencies: dependencyHashes,
         dependencyPaths: finalDependencies,
+        dependenciesComplete,
       };
     } catch (error) {
       // Clear progress on any error before re-throwing

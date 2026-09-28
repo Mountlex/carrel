@@ -4,7 +4,7 @@ import { mutation, query, internalMutation, internalQuery } from "./_generated/s
 import { auth } from "./auth";
 import { validateFilePath, validatePaperFieldsOrThrow, validateTitleOrThrow } from "./lib/validation";
 import type { Id } from "./_generated/dataModel";
-import { determineIfUpToDate, generateSlug, fetchPaperWithAuth, fetchUserPapers, fetchUserPapersBase, sortPapersByTime } from "./lib/paperHelpers";
+import { determineIfUpToDate, generateSlug, fetchPaperWithAuth, fetchUserPapers, fetchUserPapersBase, paperError, sortPapersByTime } from "./lib/paperHelpers";
 import { deletePaperAndAssociatedData } from "./lib/cascadeDelete";
 
 const LIST_ERROR_PREVIEW_CHARS = 500;
@@ -40,7 +40,7 @@ export const list = query({
       pdfSourceType: trackedFile?.pdfSourceType ?? null,
       buildStatus: paper.buildStatus,
       compilationProgress: paper.compilationProgress,
-      lastSyncError: errorPreview(paper.lastSyncError),
+      lastSyncError: errorPreview(paperError(paper)),
       isPublic: paper.isPublic,
       lastAffectedCommitTime: paper.lastAffectedCommitTime,
       updatedAt: paper.updatedAt,
@@ -86,12 +86,11 @@ export const listMine = query({
       isUpToDate,
       buildStatus: paper.buildStatus,
       compilationProgress: paper.compilationProgress,
-      lastSyncError: paper.lastSyncError,
+      lastSyncError: paperError(paper),
       isPublic: paper.isPublic,
       shareSlug: paper.shareSlug,
       repositoryId: repository?._id ?? null,
       trackedFileId: trackedFile?._id ?? null,
-      lastSyncedAt: paper.lastSyncedAt,
       lastAffectedCommitTime: paper.lastAffectedCommitTime,
       lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
       createdAt: paper._creationTime,
@@ -205,7 +204,7 @@ export const listPaginated = query({
         pdfSourceType: trackedFile?.pdfSourceType ?? null,
         buildStatus: paper.buildStatus,
         compilationProgress: paper.compilationProgress,
-        lastSyncError: errorPreview(paper.lastSyncError),
+        lastSyncError: errorPreview(paperError(paper)),
         isPublic: paper.isPublic,
         lastAffectedCommitTime: paper.lastAffectedCommitTime,
         updatedAt: paper.updatedAt,
@@ -273,7 +272,7 @@ export const listForMobile = internalQuery({
       isUpToDate,
       buildStatus: paper.buildStatus,
       compilationProgress: paper.compilationProgress,
-      lastSyncError: paper.lastSyncError,
+      lastSyncError: paperError(paper),
       pdfSourceType: trackedFile?.pdfSourceType ?? null,
       lastAffectedCommitTime: paper.lastAffectedCommitTime,
       lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
@@ -323,7 +322,7 @@ export const getForMobile = internalQuery({
       isUpToDate,
       buildStatus: paper.buildStatus,
       compilationProgress: paper.compilationProgress,
-      lastSyncError: paper.lastSyncError,
+      lastSyncError: paperError(paper),
       lastAffectedCommitTime: paper.lastAffectedCommitTime,
       lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
       isPublic: paper.isPublic,
@@ -496,6 +495,7 @@ export const get = query({
 
     return {
       ...paper,
+      lastSyncError: paperError(paper),
       thumbnailUrl,
       pdfUrl,
       isUpToDate,

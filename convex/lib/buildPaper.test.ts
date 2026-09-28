@@ -32,7 +32,7 @@ function fixture(compileError?: Error, paperOverrides: Record<string, unknown> =
       case "latex:compileLatexInternal":
         if (compileError) throw compileError;
         return { storageId: "pdf", size: 100, dependencies: [{ path: "main.tex", hash: "hash" }],
-          dependencyPaths: ["main.tex", "section.tex"] };
+          dependencyPaths: ["main.tex", "section.tex"], dependenciesComplete: true };
       case "thumbnail:generateThumbnail": return null;
       default: throw new Error(`Unexpected action ${getFunctionName(ref)}`);
     }
@@ -56,7 +56,9 @@ describe("paper build completion", () => {
     });
     expect(result.updated).toBe(true);
     const update = ctx.runMutation.mock.calls.find(([ref]) => getFunctionName(ref) === "sync:updatePaperPdfWithBuildLock");
-    expect(update?.[1]).toMatchObject({ pdfFileId: "pdf", cachedDependencyPaths: ["main.tex", "section.tex"] });
+    expect(update?.[1]).toMatchObject({
+      pdfFileId: "pdf", cachedDependencyPaths: ["main.tex", "section.tex"], cachedDependenciesComplete: true,
+    });
   });
 
   it("returns a client-visible error while retaining the log and releasing the lock", async () => {
@@ -91,13 +93,25 @@ for (const [client, build] of [["web", publicBuild], ["mobile", mobileBuild]] as
       expect((await build(ctx, { paperId: "paper", userId: "user" })).updated).toBe(true);
     });
 
+    it("tells the build completion which last-change commit the build started from", async () => {
+      const completion = (ctx: ReturnType<typeof fixture>) => ctx.runMutation.mock.calls
+        .find(([ref]) => getFunctionName(ref) === "sync:updatePaperPdfWithBuildLock")?.[1];
+      const first = fixture();
+      await build(first, { paperId: "paper", userId: "user" });
+      expect(completion(first)).toMatchObject({ lastAffectedCommitHash: "commit", affectedCommitAtStart: null });
+
+      const rebuild = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "old", lastAffectedCommitHash: "edit" });
+      await build(rebuild, { paperId: "paper", userId: "user" });
+      expect(completion(rebuild)).toMatchObject({ affectedCommitAtStart: "edit", builtFromCommitHash: "commit" });
+    });
+
     it("avoids duplicate work for a successful unchanged commit", async () => {
       const ctx = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "commit", builtFromCommitHash: "commit" });
       expect((await build(ctx, { paperId: "paper", userId: "user" })).updated).toBe(false);
       expect(ctx.runAction.mock.calls.map(([ref]) => getFunctionName(ref))).not.toContain("latex:compileLatexInternal");
     });
 
-    it.each([{ force: true }, { needsSync: true }, { lastSyncError: "failed" }])(
+    it.each([{ force: true }, { needsSync: true }, { lastSyncError: "failed" }, { lastBuildError: "failed" }])(
       "rebuilds an unchanged commit when requested or invalidated: %j", async (state) => {
         const ctx = fixture(undefined, { pdfFileId: "pdf", cachedCommitHash: "commit", builtFromCommitHash: "commit", ...state });
         expect((await build(ctx, { paperId: "paper", userId: "user", force: "force" in state })).updated).toBe(true);

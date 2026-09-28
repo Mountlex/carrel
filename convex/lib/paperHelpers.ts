@@ -46,6 +46,16 @@ export function determineIfUpToDate(
   return false;
 }
 
+/**
+ * The error shown for a paper: its own build failure, otherwise the last failed
+ * refresh of its repository. Clients read both through `lastSyncError`.
+ */
+export function paperError(
+  paper: Pick<Paper, "lastBuildError" | "lastSyncError">
+): string | undefined {
+  return paper.lastBuildError ?? paper.lastSyncError;
+}
+
 interface OwnershipCheckResult {
   hasAccess: boolean;
 }

@@ -146,10 +146,12 @@ export default defineSchema({
     // Compilation progress (for UI feedback)
     compilationProgress: v.optional(v.string()),
 
-    // Last sync error (persisted for UI feedback)
+    // Last repository refresh error, cleared by the next successful refresh
     lastSyncError: v.optional(v.string()),
+    // Last build error for this paper, cleared by the next build attempt
+    lastBuildError: v.optional(v.string()),
 
-    // Inputs recorded by the last build for display (not reused during compilation).
+    // Inputs recorded by the last build (not reused during compilation).
     cachedDependencies: v.optional(v.array(v.object({
       path: v.string(),
       hash: v.string(),
@@ -157,8 +159,11 @@ export default defineSchema({
 
     // Input paths recorded by the last build, including paths without Git hashes.
     cachedDependencyPaths: v.optional(v.array(v.string())),
+    // Whether the LaTeX service reported the input paths as complete; only then
+    // may a refresh skip commits that touch none of them.
+    cachedDependenciesComplete: v.optional(v.boolean()),
 
-    // Last commit that actually affected this paper's dependencies
+    // Last commit that changed (or may have changed) this paper's inputs
     lastAffectedCommitHash: v.optional(v.string()),
     lastAffectedCommitTime: v.optional(v.number()),
     lastAffectedCommitMessage: v.optional(v.string()),

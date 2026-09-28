@@ -22,6 +22,7 @@ import type * as lib_crypto from "../lib/crypto.js";
 import type * as lib_gitProviders from "../lib/gitProviders.js";
 import type * as lib_http from "../lib/http.js";
 import type * as lib_mobileSessionPolicy from "../lib/mobileSessionPolicy.js";
+import type * as lib_paperChanges from "../lib/paperChanges.js";
 import type * as lib_paperHelpers from "../lib/paperHelpers.js";
 import type * as lib_providers_gitHelpers from "../lib/providers/gitHelpers.js";
 import type * as lib_providers_github from "../lib/providers/github.js";
@@ -67,6 +68,7 @@ declare const fullApi: ApiFromModules<{
   "lib/gitProviders": typeof lib_gitProviders;
   "lib/http": typeof lib_http;
   "lib/mobileSessionPolicy": typeof lib_mobileSessionPolicy;
+  "lib/paperChanges": typeof lib_paperChanges;
   "lib/paperHelpers": typeof lib_paperHelpers;
   "lib/providers/gitHelpers": typeof lib_providers_gitHelpers;
   "lib/providers/github": typeof lib_providers_github;

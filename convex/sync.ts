@@ -1,8 +1,10 @@
 import { ConvexError, v } from "convex/values";
 import { action, mutation, internalMutation, internalQuery, internalAction } from "./_generated/server";
+import type { ActionCtx } from "./_generated/server";
 import { api, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { auth } from "./auth";
+import { decidePaperRefresh } from "./lib/paperChanges";
 import { isFileNotFoundError } from "./lib/providers/types";
 import { checkUserRateLimit, type UserRateLimitAction } from "./lib/rateLimit";
 import { resolveBackgroundRefreshEnabled } from "./lib/settings";
@@ -403,6 +405,208 @@ export const markRepositorySyncFailure = internalMutation({
   },
 });
 
+// Check whether a committed PDF's blob still matches the one we stored.
+async function committedPdfUnchanged(
+  ctx: ActionCtx,
+  repository: Doc<"repositories">,
+  filePath: string,
+  cachedPdfBlobHash: string,
+  userId: Id<"users">
+): Promise<boolean> {
+  try {
+    const hashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
+      gitUrl: repository.gitUrl,
+      filePaths: [filePath],
+      branch: repository.defaultBranch,
+      userId,
+    });
+    return hashes[filePath] === cachedPdfBlobHash;
+  } catch (error) {
+    console.log(`Could not check PDF hash for ${filePath}: ${error}`);
+    return false;
+  }
+}
+
+// Fetch the latest commit of a repository and flag the papers it affects.
+// Shared by user-initiated, batch and background refreshes. Failures are
+// recorded on the repository's papers and returned as `failed`.
+async function refreshRepositoryForUser(
+  ctx: ActionCtx,
+  repository: Doc<"repositories">,
+  userId: Id<"users">
+): Promise<SyncResult> {
+  const repositoryId = repository._id;
+
+  // Try to acquire sync lock (optimistic locking to prevent concurrent syncs)
+  const lockResult = await ctx.runMutation(internal.sync.tryAcquireSyncLock, {
+    id: repositoryId,
+  });
+
+  if (!lockResult.acquired || !lockResult.attemptId) {
+    // Repository is already syncing - return gracefully instead of throwing
+    return { updated: false, skipped: true, reason: "Repository is already syncing" };
+  }
+
+  const attemptId = lockResult.attemptId;
+
+  try {
+    // Fetch latest commit (pass knownSha to skip expensive date fetch if unchanged)
+    let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
+      gitUrl: repository.gitUrl,
+      branch: repository.defaultBranch,
+      knownSha: repository.lastCommitHash,
+      userId,
+    });
+
+    if (latestCommit.unchanged && !repository.lastCommitTime) {
+      latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
+        gitUrl: repository.gitUrl,
+        branch: repository.defaultBranch,
+        userId,
+      });
+    }
+
+    // Convert commit date to Unix timestamp
+    const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
+    const commitAuthor = getCommitAuthor(latestCommit, repository.lastCommitAuthor);
+
+    // Check if we need to update
+    if (repository.lastCommitHash === latestCommit.sha) {
+      // No changes, just update sync time
+      const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
+        id: repositoryId,
+        lastCommitHash: latestCommit.sha,
+        lastCommitTime: commitTime,
+        lastCommitAuthor: commitAuthor,
+        lastSyncedAt: Date.now(),
+        syncStatus: "idle",
+        attemptId,
+      });
+      if (!result.success) {
+        console.log(`Sync attempt ${attemptId} was superseded`);
+        return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
+      }
+      await ctx.runMutation(internal.sync.clearPaperSyncErrors, { repositoryId });
+      return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    // Validate attempt before expensive operations
+    const isStillValid = await ctx.runQuery(internal.sync.validateSyncAttempt, {
+      repositoryId,
+      attemptId,
+    });
+    if (!isStillValid) {
+      console.log(`Sync attempt ${attemptId} was superseded before processing papers`);
+      return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    // New commit detected - list the changed files to find the affected papers.
+    // null means unknown: first sync, Overleaf, or a failed/truncated comparison.
+    let changedFiles: ReadonlySet<string> | null = null;
+    if (repository.lastCommitHash) {
+      const files = await ctx.runAction(internal.git.fetchChangedFilesInternal, {
+        gitUrl: repository.gitUrl,
+        baseCommit: repository.lastCommitHash,
+        headCommit: latestCommit.sha,
+        userId,
+      });
+      console.log(`Found ${files.length} changed files between commits`);
+      if (files.length > 0) changedFiles = new Set(files);
+    }
+
+    const papers: Doc<"papers">[] = await ctx.runQuery(internal.sync.getPapersForRepository, { repositoryId });
+
+    // Batch load all tracked files upfront to avoid O(n) sequential queries
+    const trackedFileIds = papers
+      .map(p => p.trackedFileId)
+      .filter((id): id is Id<"trackedFiles"> => id !== undefined);
+    const trackedFiles: Doc<"trackedFiles">[] = await ctx.runQuery(internal.sync.getTrackedFilesByIds, { ids: trackedFileIds });
+    const trackedFileMap = new Map(trackedFiles.map(tf => [tf._id, tf]));
+
+    // Pre-fetch notification preferences once for the user (avoids N lookups in the paper loop)
+    const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
+      userId,
+    });
+    const prefMinutes = preferences.updateCooldownMinutes ?? 30;
+    const cachedNotificationsEnabled = preferences.enabled
+      && preferences.paperUpdated
+      && preferences.backgroundSync
+      && prefMinutes >= 0;
+    const cachedNotificationCooldownMs = Math.max(0, prefMinutes) * 60 * 1000;
+
+    const affectedByCommit = {
+      repositoryId,
+      attemptId,
+      lastAffectedCommitHash: latestCommit.sha,
+      lastAffectedCommitTime: commitTime,
+      lastAffectedCommitMessage: latestCommit.message,
+      lastAffectedCommitAuthor: commitAuthor,
+      cachedNotificationsEnabled,
+      cachedNotificationCooldownMs,
+    };
+
+    for (const paper of papers) {
+      // Skip papers without tracked files
+      if (!paper.trackedFileId) continue;
+
+      const trackedFile = trackedFileMap.get(paper.trackedFileId);
+      let action = decidePaperRefresh(paper, trackedFile, changedFiles, latestCommit.sha);
+
+      if (action === "checkPdfBlob") {
+        const unchanged = trackedFile && paper.cachedPdfBlobHash
+          ? await committedPdfUnchanged(ctx, repository, trackedFile.filePath, paper.cachedPdfBlobHash, userId)
+          : false;
+        action = unchanged ? "advance" : "markOutdated";
+      }
+
+      if (action === "advance") {
+        await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
+          id: paper._id,
+          cachedCommitHash: latestCommit.sha,
+          repositoryId,
+          attemptId,
+        });
+      } else if (action === "markOutdated" || action === "recordChange") {
+        // recordChange: the PDF already reflects this commit, so only the
+        // last-change information moves and no notification is sent.
+        await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
+          id: paper._id,
+          needsSync: action === "markOutdated",
+          ...affectedByCommit,
+        });
+      }
+      // "keep": the paper stays outdated from an earlier commit.
+    }
+
+    // Update repository with new commit
+    const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
+      id: repositoryId,
+      lastCommitHash: latestCommit.sha,
+      lastCommitTime: commitTime,
+      lastCommitAuthor: commitAuthor,
+      lastSyncedAt: Date.now(),
+      syncStatus: "idle",
+      attemptId,
+    });
+
+    if (!result.success) {
+      console.log(`Sync attempt ${attemptId} was superseded at final update`);
+      return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    await ctx.runMutation(internal.sync.clearPaperSyncErrors, { repositoryId });
+    return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
+  } catch (error) {
+    const normalizedError = normalizeRepositorySyncError(error);
+    await ctx.runMutation(internal.sync.markRepositorySyncFailure, {
+      repositoryId,
+      error: normalizedError.message,
+      attemptId,
+    });
+    return { updated: false, failed: true, reason: normalizedError.message };
+  }
+}
+
 // Refresh a repository - fetch latest commit and check if papers need updates
 // (renamed from syncRepository for clearer terminology)
 export const refreshRepository = action({
@@ -429,235 +633,11 @@ export const refreshRepository = action({
       throw new Error("Unauthorized");
     }
 
-    // Try to acquire sync lock (optimistic locking to prevent concurrent syncs)
-    const lockResult = await ctx.runMutation(internal.sync.tryAcquireSyncLock, {
-      id: args.repositoryId,
-    });
-
-    if (!lockResult.acquired || !lockResult.attemptId) {
-      // Repository is already syncing - return gracefully instead of throwing
-      return { updated: false, skipped: true, reason: "Repository is already syncing" };
+    const result = await refreshRepositoryForUser(ctx, repository, userId);
+    if (result.failed) {
+      throw new Error(result.reason);
     }
-
-    const attemptId = lockResult.attemptId;
-
-    try {
-      // Fetch latest commit (pass knownSha to skip expensive date fetch if unchanged)
-      let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-        gitUrl: repository.gitUrl,
-        branch: repository.defaultBranch,
-        knownSha: repository.lastCommitHash,
-        userId,
-      });
-
-      if (latestCommit.unchanged && !repository.lastCommitTime) {
-        latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-          gitUrl: repository.gitUrl,
-          branch: repository.defaultBranch,
-          userId,
-        });
-      }
-
-      // Convert commit date to Unix timestamp
-      const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
-
-      // Get all papers for this repository
-      const papers = await ctx.runQuery(internal.sync.getPapersForRepository, {
-        repositoryId: args.repositoryId,
-      });
-
-      // Check if we need to update
-      if (repository.lastCommitHash === latestCommit.sha) {
-        // No changes, just update sync time
-        const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
-          id: args.repositoryId,
-          lastCommitHash: latestCommit.sha,
-          lastCommitTime: commitTime,
-          lastCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-          lastSyncedAt: Date.now(),
-          syncStatus: "idle",
-          attemptId,
-        });
-        if (!result.success) {
-          console.log(`Sync attempt ${attemptId} was superseded`);
-        }
-        await ctx.runMutation(internal.sync.clearPaperSyncErrors, {
-          repositoryId: args.repositoryId,
-        });
-        return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Validate attempt before expensive operations
-      const isStillValid = await ctx.runQuery(internal.sync.validateSyncAttempt, {
-        repositoryId: args.repositoryId,
-        attemptId,
-      });
-      if (!isStillValid) {
-        console.log(`Sync attempt ${attemptId} was superseded before processing papers`);
-        return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // New commit detected - fetch changed files to efficiently check which papers are affected
-      let changedFiles: string[] = [];
-      if (repository.lastCommitHash) {
-        changedFiles = await ctx.runAction(internal.git.fetchChangedFilesInternal, {
-          gitUrl: repository.gitUrl,
-          baseCommit: repository.lastCommitHash,
-          headCommit: latestCommit.sha,
-          userId,
-        });
-        console.log(`Found ${changedFiles.length} changed files between commits`);
-      }
-      const changedFilesSet = new Set(changedFiles);
-
-      // Batch load all tracked files upfront to avoid O(n) sequential queries
-      const trackedFileIds = papers
-        .map(p => p.trackedFileId)
-        .filter((id): id is Id<"trackedFiles"> => id !== undefined);
-      const trackedFiles = await ctx.runQuery(internal.sync.getTrackedFilesByIds, { ids: trackedFileIds });
-      const trackedFileMap = new Map(trackedFiles.map(tf => [tf._id, tf]));
-
-      // Pre-fetch notification preferences once for the user (avoids N lookups in the paper loop)
-      const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
-        userId,
-      });
-      const prefMinutes = preferences.updateCooldownMinutes ?? 30;
-      const cachedNotificationsEnabled = preferences.enabled
-        && preferences.paperUpdated
-        && preferences.backgroundSync
-        && prefMinutes >= 0;
-      const cachedNotificationCooldownMs = Math.max(0, prefMinutes) * 60 * 1000;
-
-      // Process each paper
-      for (const paper of papers) {
-        // Skip papers without tracked files
-        if (!paper.trackedFileId) continue;
-
-        const trackedFile = trackedFileMap.get(paper.trackedFileId);
-
-        // A manual build may already have compiled this revision before the
-        // repository refresh noticed it. Do not request the same work again.
-        if (paper.pdfFileId && paper.builtFromCommitHash === latestCommit.sha &&
-            paper.needsSync !== true && !paper.lastSyncError) continue;
-
-        // If paper has never been synced, it needs sync
-        if (!paper.pdfFileId || !paper.cachedCommitHash) {
-          await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-            id: paper._id,
-            needsSync: true,
-            repositoryId: args.repositoryId,
-            attemptId,
-            lastAffectedCommitHash: latestCommit.sha,
-            lastAffectedCommitTime: commitTime,
-            lastAffectedCommitMessage: latestCommit.message,
-            lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-            cachedNotificationsEnabled,
-            cachedNotificationCooldownMs,
-          });
-          continue;
-        }
-
-        // For committed PDF source type, check if the PDF file changed
-        if (trackedFile && trackedFile.pdfSourceType === "committed") {
-          // If we have changed files list, use it for quick check
-          if (changedFiles.length > 0 && !changedFilesSet.has(trackedFile.filePath)) {
-            // PDF file not in changed list - just update commit hash
-            console.log(`Committed PDF not in changed files for paper ${paper._id}`);
-            await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-              id: paper._id,
-              cachedCommitHash: latestCommit.sha,
-              repositoryId: args.repositoryId,
-              attemptId,
-            });
-            continue;
-          }
-
-          // Fall back to blob hash check if no changed files list or file is in list
-          if (paper.cachedPdfBlobHash) {
-            try {
-              const currentHashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
-                gitUrl: repository.gitUrl,
-                filePaths: [trackedFile.filePath],
-                branch: repository.defaultBranch,
-                userId,
-              });
-              const currentPdfHash = currentHashes[trackedFile.filePath];
-
-              if (currentPdfHash && currentPdfHash === paper.cachedPdfBlobHash) {
-                console.log(`Committed PDF unchanged for paper ${paper._id}, skipping re-download`);
-                await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                  id: paper._id,
-                  cachedCommitHash: latestCommit.sha,
-                  repositoryId: args.repositoryId,
-                  attemptId,
-                });
-                continue;
-              }
-            } catch (error) {
-              console.log(`Could not check PDF hash for paper ${paper._id}: ${error}`);
-            }
-          }
-
-          // PDF needs re-download
-        await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-          id: paper._id,
-          needsSync: true,
-          repositoryId: args.repositoryId,
-          attemptId,
-          lastAffectedCommitHash: latestCommit.sha,
-          lastAffectedCommitTime: commitTime,
-          lastAffectedCommitMessage: latestCommit.message,
-          lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-          cachedNotificationsEnabled,
-          cachedNotificationCooldownMs,
-        });
-        continue;
-      }
-
-        // A new commit requires a clean build; old input lists can omit new files.
-        await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-          id: paper._id,
-          needsSync: true,
-          repositoryId: args.repositoryId,
-          attemptId,
-          lastAffectedCommitHash: latestCommit.sha,
-          lastAffectedCommitTime: commitTime,
-          lastAffectedCommitMessage: latestCommit.message,
-          lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-          cachedNotificationsEnabled,
-          cachedNotificationCooldownMs,
-        });
-      }
-
-      // Update repository with new commit
-      const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
-        id: args.repositoryId,
-        lastCommitHash: latestCommit.sha,
-        lastCommitTime: commitTime,
-        lastCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-        lastSyncedAt: Date.now(),
-        syncStatus: "idle",
-        attemptId,
-      });
-
-      if (!result.success) {
-        console.log(`Sync attempt ${attemptId} was superseded at final update`);
-        return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      await ctx.runMutation(internal.sync.clearPaperSyncErrors, {
-        repositoryId: args.repositoryId,
-      });
-      return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-    } catch (error) {
-      const normalizedError = normalizeRepositorySyncError(error);
-      await ctx.runMutation(internal.sync.markRepositorySyncFailure, {
-        repositoryId: args.repositoryId,
-        error: normalizedError.message,
-        attemptId,
-      });
-      throw new Error(normalizedError.message);
-    }
+    return result;
   },
 });
 
@@ -673,12 +653,15 @@ export const updatePaperPdfWithBuildLock = internalMutation({
       hash: v.string(),
     }))),
     cachedDependencyPaths: v.optional(v.array(v.string())),
+    cachedDependenciesComplete: v.optional(v.boolean()),
     cachedPdfBlobHash: v.optional(v.string()),
     attemptId: v.optional(v.string()),
     lastAffectedCommitHash: v.optional(v.string()),
     lastAffectedCommitTime: v.optional(v.number()),
     lastAffectedCommitMessage: v.optional(v.string()),
     lastAffectedCommitAuthor: v.optional(v.union(v.string(), v.null())),
+    // The paper's last-change commit when the build started (null if none).
+    affectedCommitAtStart: v.optional(v.union(v.string(), v.null())),
     builtFromCommitHash: v.optional(v.string()),
     builtFromCommitTime: v.optional(v.number()),
     builtFromCommitAuthor: v.optional(v.union(v.string(), v.null())),
@@ -714,33 +697,45 @@ export const updatePaperPdfWithBuildLock = internalMutation({
       });
     }
 
+    // A refresh may have flagged a newer commit while this build ran. The PDF
+    // does not contain that change, so the paper stays outdated.
+    const flaggedDuringBuild = paper?.needsSync === true
+      && args.affectedCommitAtStart !== undefined
+      && (paper.lastAffectedCommitHash ?? null) !== args.affectedCommitAtStart
+      && paper.lastAffectedCommitHash !== args.builtFromCommitHash;
+
     const patchData: Record<string, unknown> = {
       pdfFileId: args.pdfFileId,
       cachedCommitHash: args.cachedCommitHash,
       fileSize: args.fileSize,
       cachedDependencies: args.cachedDependencies,
       cachedDependencyPaths: args.cachedDependencyPaths,
+      cachedDependenciesComplete: args.cachedDependenciesComplete,
       cachedPdfBlobHash: args.cachedPdfBlobHash,
-      needsSync: false,
-      needsSyncSetAt: undefined,
-      lastUpdateNotificationAt: undefined,
+      lastBuildError: undefined,
       lastSyncError: undefined,
       buildStatus: "idle", // Clear build status on success
       updatedAt: Date.now(),
     };
+    if (!flaggedDuringBuild) {
+      patchData.needsSync = false;
+      patchData.needsSyncSetAt = undefined;
+      patchData.lastUpdateNotificationAt = undefined;
+    }
 
-    // Only update lastAffectedCommit fields if provided (when dependencies actually changed)
-    if (args.lastAffectedCommitHash) {
+    // Repository refreshes record which commit changed a paper's inputs; a
+    // build only fills in the last-change commit for a paper without one.
+    if (!paper?.lastAffectedCommitHash && args.lastAffectedCommitHash) {
       patchData.lastAffectedCommitHash = args.lastAffectedCommitHash;
-    }
-    if (args.lastAffectedCommitTime) {
-      patchData.lastAffectedCommitTime = args.lastAffectedCommitTime;
-    }
-    if (args.lastAffectedCommitMessage) {
-      patchData.lastAffectedCommitMessage = args.lastAffectedCommitMessage;
-    }
-    if (args.lastAffectedCommitAuthor && args.lastAffectedCommitAuthor !== null) {
-      patchData.lastAffectedCommitAuthor = args.lastAffectedCommitAuthor;
+      if (args.lastAffectedCommitTime) {
+        patchData.lastAffectedCommitTime = args.lastAffectedCommitTime;
+      }
+      if (args.lastAffectedCommitMessage) {
+        patchData.lastAffectedCommitMessage = args.lastAffectedCommitMessage;
+      }
+      if (args.lastAffectedCommitAuthor && args.lastAffectedCommitAuthor !== null) {
+        patchData.lastAffectedCommitAuthor = args.lastAffectedCommitAuthor;
+      }
     }
 
     // Update builtFromCommit fields (the commit used to build this PDF)
@@ -780,9 +775,11 @@ export const updatePaperBuildError = internalMutation({
       }
     }
     await ctx.db.patch(args.id, {
-      lastSyncError: truncateStoredSyncError(args.error),
+      lastBuildError: truncateStoredSyncError(args.error),
       updatedAt: Date.now(),
     });
+    // Builds clear the previous error when they start; only failures notify.
+    if (args.error === undefined) return;
     await ctx.scheduler.runAfter(2_000, internal.notifications.notifyBuildCompleted, {
       paperId: args.id,
       status: "failure",
@@ -792,31 +789,7 @@ export const updatePaperBuildError = internalMutation({
   },
 });
 
-// Update paper sync error
-export const updatePaperSyncError = internalMutation({
-  args: {
-    id: v.id("papers"),
-    error: v.optional(v.string()),
-    repositoryId: v.optional(v.id("repositories")),
-    attemptId: v.optional(v.string()),
-  },
-  handler: async (ctx, args) => {
-    // If attemptId and repositoryId are provided, validate first to prevent stale updates
-    if (args.attemptId && args.repositoryId) {
-      const repo = await ctx.db.get(args.repositoryId);
-      if (repo && repo.currentSyncAttemptId !== args.attemptId) {
-        console.log(`Skipping stale error update for paper ${args.id} (attempt ${args.attemptId} superseded)`);
-        return;
-      }
-    }
-    await ctx.db.patch(args.id, {
-      lastSyncError: truncateStoredSyncError(args.error),
-      updatedAt: Date.now(),
-    });
-  },
-});
-
-// Update paper commit hash only (when dependencies haven't changed)
+// Update paper commit hash only (when its inputs haven't changed)
 export const updatePaperCommitOnly = internalMutation({
   args: {
     id: v.id("papers"),
@@ -851,7 +824,8 @@ export const updatePaperCommitOnly = internalMutation({
   },
 });
 
-// Clear sync errors for all papers in a repository (called after successful refresh)
+// Clear repository refresh errors for all papers in a repository (called after
+// a successful refresh). Build errors live in lastBuildError and are kept.
 export const clearPaperSyncErrors = internalMutation({
   args: {
     repositoryId: v.id("repositories"),
@@ -1078,7 +1052,7 @@ export const buildPaper = action({
       const builtCommit = trackedFile.pdfSourceType === "compile"
         ? paper.builtFromCommitHash
         : paper.cachedCommitHash;
-      if (!args.force && !paper.lastSyncError && paper.needsSync !== true &&
+      if (!args.force && !paper.lastBuildError && !paper.lastSyncError && paper.needsSync !== true &&
           builtCommit === latestCommit.sha && paper.pdfFileId) {
         // Clear needsSync flag since we're up to date, then release lock
         await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
@@ -1108,6 +1082,7 @@ export const buildPaper = action({
       let fileSize: number;
       let dependencies: Array<{ path: string; hash: string }> | undefined;
       let dependencyPaths: string[] | undefined;
+      let dependenciesComplete: boolean | undefined;
       let pdfBlobHash: string | undefined;
 
       if (trackedFile.pdfSourceType === "compile") {
@@ -1124,6 +1099,7 @@ export const buildPaper = action({
         fileSize = result.size;
         dependencies = result.dependencies;
         dependencyPaths = result.dependencyPaths;
+        dependenciesComplete = result.dependenciesComplete;
       } else {
         // Fetch committed PDF and store directly to Convex storage
         const result = await ctx.runAction(internal.git.fetchAndStoreFileInternal, {
@@ -1151,7 +1127,7 @@ export const buildPaper = action({
       // Compute commit time for last affected tracking
       const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
 
-      // Update paper with new PDF using paper-level lock validation (also clears lastSyncError and buildStatus)
+      // Update paper with new PDF using paper-level lock validation (also clears errors and buildStatus)
       const updateResult = await ctx.runMutation(internal.sync.updatePaperPdfWithBuildLock, {
         id: args.paperId,
         pdfFileId: storageId as Id<"_storage">,
@@ -1159,12 +1135,14 @@ export const buildPaper = action({
         fileSize,
         cachedDependencies: dependencies,
         cachedDependencyPaths: dependencyPaths,
+        cachedDependenciesComplete: dependenciesComplete,
         cachedPdfBlobHash: pdfBlobHash,
         attemptId,
         lastAffectedCommitHash: latestCommit.sha,
         lastAffectedCommitTime: commitTime,
         lastAffectedCommitMessage: latestCommit.message,
         lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
+        affectedCommitAtStart: paper.lastAffectedCommitHash ?? null,
         builtFromCommitHash: latestCommit.sha,
         builtFromCommitTime: commitTime,
         builtFromCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
@@ -1328,7 +1306,7 @@ export const buildPaperForMobile = internalAction({
       const builtCommit = trackedFile.pdfSourceType === "compile"
         ? paper.builtFromCommitHash
         : paper.cachedCommitHash;
-      if (!args.force && !paper.lastSyncError && paper.needsSync !== true &&
+      if (!args.force && !paper.lastBuildError && !paper.lastSyncError && paper.needsSync !== true &&
           builtCommit === latestCommit.sha && paper.pdfFileId) {
         await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
           id: paperId,
@@ -1347,6 +1325,7 @@ export const buildPaperForMobile = internalAction({
       let fileSize: number;
       let dependencies: Array<{ path: string; hash: string }> | undefined;
       let dependencyPaths: string[] | undefined;
+      let dependenciesComplete: boolean | undefined;
 
       if (trackedFile.pdfSourceType === "compile") {
         const result = await ctx.runAction(internal.latex.compileLatexInternal, {
@@ -1362,6 +1341,7 @@ export const buildPaperForMobile = internalAction({
         fileSize = result.size;
         dependencies = result.dependencies;
         dependencyPaths = result.dependencyPaths;
+        dependenciesComplete = result.dependenciesComplete;
       } else {
         // Fetch committed PDF and store directly to Convex storage
         const result = await ctx.runAction(internal.git.fetchAndStoreFileInternal, {
@@ -1384,11 +1364,13 @@ export const buildPaperForMobile = internalAction({
         fileSize,
         cachedDependencies: dependencies,
         cachedDependencyPaths: dependencyPaths,
+        cachedDependenciesComplete: dependenciesComplete,
         attemptId,
         lastAffectedCommitHash: latestCommit.sha,
         lastAffectedCommitTime: commitTime,
         lastAffectedCommitMessage: latestCommit.message,
         lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
+        affectedCommitAtStart: paper.lastAffectedCommitHash ?? null,
         builtFromCommitHash: latestCommit.sha,
         builtFromCommitTime: commitTime,
         builtFromCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
@@ -1480,236 +1462,7 @@ export const refreshRepositoryInternal = internalAction({
       return { updated: false, skipped: true, reason: "Not found or unauthorized" };
     }
 
-    // Try to acquire sync lock (optimistic locking to prevent concurrent syncs)
-    const lockResult = await ctx.runMutation(internal.sync.tryAcquireSyncLock, {
-      id: args.repositoryId,
-    });
-
-    if (!lockResult.acquired || !lockResult.attemptId) {
-      return { updated: false, skipped: true, reason: "Repository is already syncing" };
-    }
-
-    const attemptId = lockResult.attemptId;
-
-    try {
-      // Fetch latest commit (pass knownSha to skip expensive date fetch if unchanged)
-      let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-        gitUrl: repository.gitUrl,
-        branch: repository.defaultBranch,
-        knownSha: repository.lastCommitHash,
-        userId: args.userId,
-      });
-
-      if (latestCommit.unchanged && !repository.lastCommitTime) {
-        latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-          gitUrl: repository.gitUrl,
-          branch: repository.defaultBranch,
-          userId: args.userId,
-        });
-      }
-
-      // Convert commit date to Unix timestamp
-      const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
-
-      // Get all papers for this repository
-      const papers = await ctx.runQuery(internal.sync.getPapersForRepository, {
-        repositoryId: args.repositoryId,
-      });
-
-      // Check if we need to update
-      if (repository.lastCommitHash === latestCommit.sha) {
-        // No changes, just update sync time
-        const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
-          id: args.repositoryId,
-          lastCommitHash: latestCommit.sha,
-          lastCommitTime: commitTime,
-          lastCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-          lastSyncedAt: Date.now(),
-          syncStatus: "idle",
-          attemptId,
-        });
-        if (!result.success) {
-          console.log(`Sync attempt ${attemptId} was superseded`);
-          return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-        }
-        await ctx.runMutation(internal.sync.clearPaperSyncErrors, {
-          repositoryId: args.repositoryId,
-        });
-        return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Validate attempt before expensive operations
-      const isStillValid = await ctx.runQuery(internal.sync.validateSyncAttempt, {
-        repositoryId: args.repositoryId,
-        attemptId,
-      });
-      if (!isStillValid) {
-        console.log(`Sync attempt ${attemptId} was superseded before processing papers`);
-        return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // New commit detected - fetch changed files to efficiently check which papers are affected
-      let changedFiles: string[] = [];
-      if (repository.lastCommitHash) {
-        changedFiles = await ctx.runAction(internal.git.fetchChangedFilesInternal, {
-          gitUrl: repository.gitUrl,
-          baseCommit: repository.lastCommitHash,
-          headCommit: latestCommit.sha,
-          userId: args.userId,
-        });
-        console.log(`Found ${changedFiles.length} changed files between commits`);
-      }
-      const changedFilesSet = new Set(changedFiles);
-
-      // Batch load all tracked files upfront to avoid O(n) sequential queries
-      const trackedFileIds = papers
-        .map(p => p.trackedFileId)
-        .filter((id): id is Id<"trackedFiles"> => id !== undefined);
-      const trackedFiles = await ctx.runQuery(internal.sync.getTrackedFilesByIds, { ids: trackedFileIds });
-      const trackedFileMap = new Map(trackedFiles.map(tf => [tf._id, tf]));
-
-      // Pre-fetch notification preferences once for the user (avoids N lookups in the paper loop)
-      const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
-        userId: args.userId,
-      });
-      const prefMinutes = preferences.updateCooldownMinutes ?? 30;
-      const cachedNotificationsEnabled = preferences.enabled
-        && preferences.paperUpdated
-        && preferences.backgroundSync
-        && prefMinutes >= 0;
-      const cachedNotificationCooldownMs = Math.max(0, prefMinutes) * 60 * 1000;
-
-      // Process each paper
-      for (const paper of papers) {
-        // Skip papers without tracked files
-        if (!paper.trackedFileId) continue;
-
-        const trackedFile = trackedFileMap.get(paper.trackedFileId);
-
-        // A manual build may already have compiled this revision before the
-        // repository refresh noticed it. Do not request the same work again.
-        if (paper.pdfFileId && paper.builtFromCommitHash === latestCommit.sha &&
-            paper.needsSync !== true && !paper.lastSyncError) continue;
-
-        // If paper has never been synced, it needs sync
-        if (!paper.pdfFileId || !paper.cachedCommitHash) {
-          await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-            id: paper._id,
-            needsSync: true,
-            repositoryId: args.repositoryId,
-            attemptId,
-            lastAffectedCommitHash: latestCommit.sha,
-            lastAffectedCommitTime: commitTime,
-            lastAffectedCommitMessage: latestCommit.message,
-            lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-            cachedNotificationsEnabled,
-            cachedNotificationCooldownMs,
-          });
-          continue;
-        }
-
-        // For committed PDF source type, check if the PDF file changed
-        if (trackedFile && trackedFile.pdfSourceType === "committed") {
-          // If we have changed files list, use it for quick check
-          if (changedFiles.length > 0 && !changedFilesSet.has(trackedFile.filePath)) {
-            // PDF file not in changed list - just update commit hash
-            console.log(`Committed PDF not in changed files for paper ${paper._id}`);
-            await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-              id: paper._id,
-              cachedCommitHash: latestCommit.sha,
-              repositoryId: args.repositoryId,
-              attemptId,
-            });
-            continue;
-          }
-
-          // Fall back to blob hash check if no changed files list or file is in list
-          if (paper.cachedPdfBlobHash) {
-            try {
-              const currentHashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
-                gitUrl: repository.gitUrl,
-                filePaths: [trackedFile.filePath],
-                branch: repository.defaultBranch,
-                userId: args.userId,
-              });
-              const currentPdfHash = currentHashes[trackedFile.filePath];
-
-              if (currentPdfHash && currentPdfHash === paper.cachedPdfBlobHash) {
-                console.log(`Committed PDF unchanged for paper ${paper._id}, skipping re-download`);
-                await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-                  id: paper._id,
-                  cachedCommitHash: latestCommit.sha,
-                  repositoryId: args.repositoryId,
-                  attemptId,
-                });
-                continue;
-              }
-            } catch (error) {
-              console.log(`Could not check PDF hash for paper ${paper._id}: ${error}`);
-            }
-          }
-
-          // PDF needs re-download
-          await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-            id: paper._id,
-            needsSync: true,
-            repositoryId: args.repositoryId,
-            attemptId,
-            lastAffectedCommitHash: latestCommit.sha,
-            lastAffectedCommitTime: commitTime,
-            lastAffectedCommitMessage: latestCommit.message,
-            lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-            cachedNotificationsEnabled,
-            cachedNotificationCooldownMs,
-          });
-          continue;
-        }
-
-        // A new commit requires a clean build, including newly introduced inputs.
-        await ctx.runMutation(internal.sync.updatePaperNeedsSync, {
-          id: paper._id,
-          needsSync: true,
-          repositoryId: args.repositoryId,
-          attemptId,
-          lastAffectedCommitHash: latestCommit.sha,
-          lastAffectedCommitTime: commitTime,
-          lastAffectedCommitMessage: latestCommit.message,
-          lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-          cachedNotificationsEnabled,
-          cachedNotificationCooldownMs,
-        });
-      }
-
-      // Update repository with new commit
-      const result = await ctx.runMutation(internal.sync.updateRepositoryAfterSync, {
-        id: args.repositoryId,
-        lastCommitHash: latestCommit.sha,
-        lastCommitTime: commitTime,
-        lastCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-        lastSyncedAt: Date.now(),
-        syncStatus: "idle",
-        attemptId,
-      });
-
-      if (!result.success) {
-        console.log(`Sync attempt ${attemptId} was superseded at final update`);
-        return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      await ctx.runMutation(internal.sync.clearPaperSyncErrors, {
-        repositoryId: args.repositoryId,
-      });
-
-      return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-    } catch (error) {
-      const normalizedError = normalizeRepositorySyncError(error);
-      await ctx.runMutation(internal.sync.markRepositorySyncFailure, {
-        repositoryId: args.repositoryId,
-        error: normalizedError.message,
-        attemptId,
-      });
-      return { updated: false, failed: true, reason: normalizedError.message };
-    }
+    return refreshRepositoryForUser(ctx, repository, args.userId);
   },
 });
 

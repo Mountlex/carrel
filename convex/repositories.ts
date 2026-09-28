@@ -5,6 +5,7 @@ import { auth } from "./auth";
 import { validateFilePath, validateRepositoryNameOrThrow } from "./lib/validation";
 import { parseRepoUrl } from "./lib/gitProviders";
 import { deletePaperAndAssociatedData } from "./lib/cascadeDelete";
+import { paperError } from "./lib/paperHelpers";
 
 // List all repositories for a user (with sync status)
 export const list = query({
@@ -65,7 +66,7 @@ export const list = query({
       }
 
       // Count papers with errors
-      const papersWithErrors = papers.filter((p) => p.lastSyncError).length;
+      const papersWithErrors = papers.filter((p) => paperError(p)).length;
 
       return {
         ...repo,
@@ -438,7 +439,7 @@ export const listForMobile = internalQuery({
         paperSyncStatus = allInSync ? "in_sync" : "needs_sync";
       }
 
-      const papersWithErrors = papers.filter((p) => p.lastSyncError).length;
+      const papersWithErrors = papers.filter((p) => paperError(p)).length;
 
       return {
         _id: repo._id,

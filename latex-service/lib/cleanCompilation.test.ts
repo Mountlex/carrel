@@ -43,7 +43,7 @@ if(!out || fs.readdirSync(out).length) throw Error('Output directory must start 
 for(let i=0;i<7;i++) if(!fs.existsSync('section'+i+'.tex')) throw Error('Missing input '+i);
 const source=fs.readFileSync('main.tex','utf8');
 fs.writeFileSync(path.join(out,'main.aux'),'build state');
-fs.writeFileSync(path.join(out,'main.fls'),'PWD '+process.cwd()+'\\nINPUT main.tex\\nINPUT section0.tex\\n');
+if(source!=='no-fls') fs.writeFileSync(path.join(out,'main.fls'),'PWD '+process.cwd()+'\\nINPUT main.tex\\nINPUT section0.tex\\n');
 if(source!=='no-output') fs.writeFileSync(path.join(out,'main.pdf'),source==='invalid-output'?'invalid':'%PDF-1.4\\n'+source);
 if(source==='failure') {console.log('Intentional compilation failure');process.exit(1);}
 `, { mode: 0o755 });
@@ -80,6 +80,8 @@ if(source==='failure') {console.log('Intentional compilation failure');process.e
     expect(JSON.parse(first.response.headers.get("X-Dependency-Hashes")!)).toContainEqual({
       path: "main.tex", hash: gitCommand(["rev-parse", "HEAD:main.tex"]).trim(),
     });
+    expect(JSON.parse(first.response.headers.get("X-Dependencies")!)).toEqual(["main.tex", "section0.tex"]);
+    expect(first.response.headers.get("X-Dependencies-Complete")).toBe("1");
     await writeFile(path.join(repo, "main.tex"), "updated");
     const updatedCommit = commit();
     const updated = await compile(updatedCommit);
@@ -91,6 +93,12 @@ if(source==='failure') {console.log('Intentional compilation failure');process.e
     expect(pinned.response.status, pinned.body).toBe(200);
     expect(pinned.body).toContain("original");
     expect(pinned.body).not.toContain("updated");
+    // Without a recorder file only the target is known, so the list is not vouched for.
+    await writeFile(path.join(repo, "main.tex"), "no-fls");
+    const unrecorded = await compile(commit());
+    expect(unrecorded.response.status, unrecorded.body).toBe(200);
+    expect(JSON.parse(unrecorded.response.headers.get("X-Dependencies")!)).toEqual(["main.tex"]);
+    expect(unrecorded.response.headers.get("X-Dependencies-Complete")).toBeNull();
     for (const source of ["failure", "no-output"]) {
       await writeFile(path.join(repo, "main.tex"), source);
       const failed = await compile(commit());
@@ -103,7 +111,7 @@ if(source==='failure') {console.log('Intentional compilation failure');process.e
     expect(JSON.parse(invalid.body).error).toBe("Compiler produced an invalid PDF");
     expect((await compile(undefined, "missing.tex")).response.status).toBe(404);
     expect((await compile("--invalid")).response.status).toBe(400);
-    expect(logs.match(/Compiler finished/g)).toHaveLength(6);
+    expect(logs.match(/Compiler finished/g)).toHaveLength(7);
   } finally {
     server.kill("SIGTERM");
     await exited;
