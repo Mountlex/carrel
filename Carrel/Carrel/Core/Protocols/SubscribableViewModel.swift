@@ -96,3 +96,21 @@ func withInitialValueDeadline<Value>(
 private struct InitialSubscriptionTimeout: LocalizedError {
     var errorDescription: String? { "The connection took too long to return your content." }
 }
+
+/// Runs `action` once the server has said whether this session is still valid.
+/// Without a connection there is no answer, so nothing changes until there is one.
+@MainActor
+func whenSessionIsKnown(
+    check: @MainActor () async throws -> Bool,
+    retryDelay: Duration = .seconds(5),
+    perform action: @MainActor (Bool) async -> Void
+) async {
+    while !Task.isCancelled {
+        if let isValid = try? await check() {
+            guard !Task.isCancelled else { return }
+            await action(isValid)
+            return
+        }
+        try? await Task.sleep(for: retryDelay)
+    }
+}

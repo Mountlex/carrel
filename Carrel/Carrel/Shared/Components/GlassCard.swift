@@ -76,7 +76,6 @@ enum GlassTheme {
     static let cardCornerRadius: CGFloat = 18
     static let rowCornerRadius: CGFloat = 14
     static let rowPadding: CGFloat = 12
-    static let bannerCornerRadius: CGFloat = 12
 
     static let heroTint: Color = Color.white.opacity(0.12)
     static let cardTint: Color = Color.white.opacity(0.08)
@@ -87,7 +86,7 @@ enum GlassTheme {
 
     static let accent = GlassStatusColor.accent.color
     static let info = accent
-    static let onAccentUIColor = UIColor { $0.userInterfaceStyle == .dark ? .black : .white }
+    static let onAccentUIColor = UIColor { @Sendable in $0.userInterfaceStyle == .dark ? .black : .white }
     static let onAccent = Color(uiColor: onAccentUIColor)
     static let success = GlassStatusColor.success.color
     static let warning = GlassStatusColor.warning.color
@@ -99,10 +98,6 @@ enum GlassTheme {
 
     static var rowShape: RoundedRectangle {
         RoundedRectangle(cornerRadius: rowCornerRadius, style: .continuous)
-    }
-
-    static var bannerShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: bannerCornerRadius, style: .continuous)
     }
 }
 

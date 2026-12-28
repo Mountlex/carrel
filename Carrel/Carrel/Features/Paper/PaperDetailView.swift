@@ -8,6 +8,10 @@ struct PaperDetailView: View {
     @State private var shareFileURL: URL?
     @State private var isPreparingShare = false
     @State private var showingBuildDetails = false
+    @State private var showingVersions = false
+    @State private var showingPublicConfirmation = false
+    @State private var isKeptOffline = false
+    @State private var isChangingOfflineStorage = false
     @State private var findRequest = 0
     @State private var toastMessage: ToastMessage?
     @State private var shareError: String?
@@ -17,6 +21,7 @@ struct PaperDetailView: View {
     @State private var hasStartedInitialBuild = false
     @ObservedObject private var convexService = ConvexService.shared
     private let buildOnOpen: Bool
+    @Environment(AuthManager.self) private var authManager
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -32,11 +37,23 @@ struct PaperDetailView: View {
         let isAuthenticated: Bool
     }
 
-    private func copyShareLink() {
-        guard let slug = viewModel.paper.shareSlug else { return }
-        UIPasteboard.general.string = "https://carrelapp.com/share/\(slug)"
+    private var downloadIdentity: PDFDownloadIdentity? {
+        authManager.userID.map { PDFDownloadIdentity(accountID: $0, paperID: viewModel.paper.id) }
+    }
+
+    private func copyShareLink(slug: String?) {
+        guard let slug else { return }
+        UIPasteboard.general.url = AuthManager.siteURL.appendingPathComponent("share").appendingPathComponent(slug)
         toastMessage = ToastMessage(text: "Link copied!", type: .success)
         HapticManager.success()
+    }
+
+    private func setKeptOffline(_ keep: Bool) async {
+        guard let downloadIdentity, !isChangingOfflineStorage else { return }
+        isChangingOfflineStorage = true
+        defer { isChangingOfflineStorage = false }
+        toastMessage = await PaperOfflineStorage.setKept(keep, paper: viewModel.paper, identity: downloadIdentity)
+        isKeptOffline = await PDFCache.shared.isKeptOffline(downloadIdentity)
     }
 
     private func prepareShareFile() async {
@@ -67,7 +84,7 @@ struct PaperDetailView: View {
             #if DEBUG
             print("Failed to prepare share file: \(error)")
             #endif
-            shareError = error.localizedDescription
+            shareError = error.userMessage
         }
     }
 
@@ -122,47 +139,70 @@ struct PaperDetailView: View {
                         Label("Edit Details", systemImage: "pencil")
                     }
 
-                    Divider()
+                    Button {
+                        Task { await setKeptOffline(!isKeptOffline) }
+                    } label: {
+                        if isKeptOffline {
+                            Label("Stop Keeping Offline", systemImage: "arrow.down.circle.fill")
+                        } else {
+                            Label("Keep Offline", systemImage: "arrow.down.circle")
+                        }
+                    }
+                    .disabled(isChangingOfflineStorage || (!isKeptOffline && viewModel.paper.pdfUrl == nil))
 
-                    if viewModel.paper.isPublic {
-                        Section("Public Link") {
+                    Section("Public Link") {
+                        if viewModel.paper.isPublic {
                             Button {
-                                copyShareLink()
+                                copyShareLink(slug: viewModel.paper.shareSlug)
                             } label: {
                                 Label("Copy Link", systemImage: "link")
                             }
 
                             Button(role: .destructive) {
-                                Task {
-                                    await viewModel.togglePublic()
-                                }
+                                Task { _ = await viewModel.setPublic(false) }
                             } label: {
                                 Label("Make Private", systemImage: "lock")
                             }
+                            .disabled(viewModel.isTogglingPublic)
+                        } else {
+                            Button {
+                                showingPublicConfirmation = true
+                            } label: {
+                                Label("Make Public…", systemImage: "globe")
+                            }
+                            .disabled(viewModel.isTogglingPublic)
                         }
                     }
 
-                    Divider()
+                    if viewModel.paper.canBuild {
+                        Divider()
 
-                    Button {
-                        HapticManager.impact(.light)
-                        Task {
-                            await viewModel.build()
+                        Button {
+                            HapticManager.impact(.light)
+                            Task {
+                                await viewModel.build()
+                            }
+                        } label: {
+                            Label("Update PDF", systemImage: "arrow.clockwise")
                         }
-                    } label: {
-                        Label("Update PDF", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(viewModel.isBuilding)
+                        .disabled(viewModel.isBuilding)
 
-                    Button {
-                        HapticManager.impact(.medium)
-                        Task {
-                            await viewModel.build(force: true)
+                        Button {
+                            HapticManager.impact(.medium)
+                            Task {
+                                await viewModel.build(force: true)
+                            }
+                        } label: {
+                            Label("Rebuild PDF", systemImage: "hammer")
                         }
-                    } label: {
-                        Label("Rebuild PDF", systemImage: "hammer")
+                        .disabled(viewModel.isBuilding)
+
+                        Button {
+                            showingVersions = true
+                        } label: {
+                            Label("Version History", systemImage: "clock.arrow.circlepath")
+                        }
                     }
-                    .disabled(viewModel.isBuilding)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -197,7 +237,25 @@ struct PaperDetailView: View {
         .sheet(isPresented: $showingEditSheet) {
             EditPaperSheet(viewModel: viewModel)
         }
-        .alert("Error", isPresented: Binding(get: { viewModel.error != nil }, set: { if !$0 { viewModel.clearError() } })) {
+        .sheet(isPresented: $showingVersions) {
+            PaperVersionsView(paper: viewModel.paper)
+        }
+        .confirmationDialog("Make this paper public?", isPresented: $showingPublicConfirmation, titleVisibility: .visible) {
+            Button("Make Public and Copy Link") {
+                Task {
+                    guard let result = await viewModel.setPublic(true), result.isPublic else { return }
+                    copyShareLink(slug: result.shareSlug)
+                }
+            }
+        } message: {
+            Text("Anyone with the link can read the PDF and see its title and authors. You can make it private again at any time.")
+        }
+        .alert("Paper Not Available", isPresented: Binding(get: { viewModel.isRemoved }, set: { _ in })) {
+            Button("OK") { dismiss() }
+        } message: {
+            Text("This paper is no longer in your library.")
+        }
+        .alert("Error", isPresented: Binding(get: { viewModel.error != nil && !showingEditSheet }, set: { if !$0 { viewModel.clearError() } })) {
             Button("OK") {
                 viewModel.clearError()
             }
@@ -220,10 +278,25 @@ struct PaperDetailView: View {
             isConnected: NetworkMonitor.shared.isConnected,
             isAuthenticated: convexService.isAuthenticated
         )) {
+            viewModel.onSessionEnded = { _ = await authManager.refreshTokenSilently() }
             await viewModel.runSubscription()
         }
+        .task(id: downloadIdentity) {
+            guard let downloadIdentity else { return }
+            isKeptOffline = await PDFCache.shared.isKeptOffline(downloadIdentity)
+        }
+        .onDisappear { viewModel.stopChecking() }
+        .onChange(of: viewModel.isRemoved) { _, isRemoved in
+            // The message cannot appear on top of another sheet.
+            guard isRemoved else { return }
+            showingEditSheet = false
+            showingVersions = false
+            showingBuildDetails = false
+            showingShareSheet = false
+            showingPublicConfirmation = false
+        }
         .task {
-            guard buildOnOpen, !hasStartedInitialBuild, !Task.isCancelled else { return }
+            guard buildOnOpen, viewModel.paper.canBuild, !hasStartedInitialBuild, !Task.isCancelled else { return }
             hasStartedInitialBuild = true
             await viewModel.build()
         }
@@ -256,15 +329,17 @@ struct PaperDetailView: View {
             } description: {
                 Text("This paper doesn't have a PDF yet.")
             } actions: {
-                Button("Build PDF") {
-                    HapticManager.impact(.light)
-                    Task {
-                        await viewModel.build()
+                if viewModel.paper.canBuild {
+                    Button("Build PDF") {
+                        HapticManager.impact(.light)
+                        Task {
+                            await viewModel.build()
+                        }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .foregroundStyle(GlassTheme.onAccent)
+                    .disabled(viewModel.isBuilding)
                 }
-                .buttonStyle(.borderedProminent)
-                .foregroundStyle(GlassTheme.onAccent)
-                .disabled(viewModel.isBuilding)
             }
         }
     }
@@ -287,6 +362,12 @@ struct PaperDetailView: View {
                                 .foregroundStyle(.secondary)
                                 .accessibilityLabel("Public paper")
                         }
+                    }
+                    if let authors = viewModel.paper.authors, !authors.isEmpty {
+                        Text(authors.joined(separator: ", "))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -375,13 +456,36 @@ struct EditPaperSheet: View {
     @Bindable var viewModel: PaperViewModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var title: String = ""
+    @State private var title: String
+    @State private var authors: String
+
+    init(viewModel: PaperViewModel) {
+        self.viewModel = viewModel
+        _title = State(initialValue: viewModel.paper.title ?? "")
+        _authors = State(initialValue: (viewModel.paper.authors ?? []).joined(separator: ", "))
+    }
+
+    private var trimmedTitle: String { title.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var authorNames: [String] {
+        authors.components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Section("Paper Details") {
-                    TextField("Title", text: $title)
+                Section("Title") {
+                    TextField("Title", text: $title, axis: .vertical)
+                }
+                Section {
+                    TextField("Authors", text: $authors, axis: .vertical)
+                        .textInputAutocapitalization(.words)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("Authors")
+                } footer: {
+                    Text("Separate names with commas.")
                 }
             }
             .navigationTitle("Edit Paper")
@@ -396,19 +500,13 @@ struct EditPaperSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         Task {
-                            let saved = await viewModel.updateMetadata(
-                                title: title.isEmpty ? nil : title
-                            )
-                            if saved {
+                            if await viewModel.updateMetadata(title: trimmedTitle, authors: authorNames) {
                                 dismiss()
                             }
                         }
                     }
-                    .disabled(viewModel.isLoading)
+                    .disabled(viewModel.isLoading || trimmedTitle.isEmpty)
                 }
-            }
-            .onAppear {
-                title = viewModel.paper.title ?? ""
             }
             .alert("Error", isPresented: Binding(
                 get: { viewModel.error != nil },

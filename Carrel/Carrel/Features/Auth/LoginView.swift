@@ -80,7 +80,7 @@ struct LoginView: View {
         let session = ASWebAuthenticationSession(
             url: url,
             callbackURLScheme: "carrel"
-        ) { callbackURL, error in
+        ) { @Sendable callbackURL, error in
             Task { @MainActor in
                 self.authSession = nil
                 defer {

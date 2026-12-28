@@ -3,6 +3,7 @@ import Foundation
 nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let title: String?
+    let authors: [String]?
     let pdfUrl: String?
     let thumbnailUrl: String?
     let isUpToDate: Bool?
@@ -10,6 +11,7 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
     let isPublic: Bool
     let shareSlug: String?
     let repositoryId: String?
+    let repositoryName: String?
     let trackedFileId: String?
     let compilationProgress: String?
     let lastSyncError: String?
@@ -18,6 +20,12 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
     let lastAffectedCommitAuthor: String?
     let createdAt: Date
     let updatedAt: Date
+
+    /// Only papers that come from a tracked repository file can be built. Uploads cannot.
+    var canBuild: Bool { repositoryId != nil && trackedFileId != nil }
+
+    /// The time used to order the library: the last source change, or when an upload was added.
+    var sortDate: Date { repositoryId == nil ? createdAt : (lastAffectedCommitTime ?? updatedAt) }
 
     // Derive status from isUpToDate, buildStatus, and lastSyncError (matches web app)
     var status: PaperStatus {
@@ -31,9 +39,9 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id = "_id"
-        case title, pdfUrl, thumbnailUrl
+        case title, authors, pdfUrl, thumbnailUrl
         case isUpToDate, buildStatus
-        case isPublic, shareSlug, repositoryId, trackedFileId
+        case isPublic, shareSlug, repositoryId, repositoryName, trackedFileId
         case compilationProgress, lastSyncError
         case lastSyncedAt, lastAffectedCommitTime, lastAffectedCommitAuthor
         case createdAt, updatedAt
@@ -43,6 +51,7 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         title = try container.decodeIfPresent(String.self, forKey: .title)
+        authors = try container.decodeIfPresent([String].self, forKey: .authors)
         pdfUrl = try container.decodeIfPresent(String.self, forKey: .pdfUrl)
         thumbnailUrl = try container.decodeIfPresent(String.self, forKey: .thumbnailUrl)
         isUpToDate = try container.decodeIfPresent(Bool.self, forKey: .isUpToDate)
@@ -50,6 +59,7 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
         isPublic = try container.decodeIfPresent(Bool.self, forKey: .isPublic) ?? false
         shareSlug = try container.decodeIfPresent(String.self, forKey: .shareSlug)
         repositoryId = try container.decodeIfPresent(String.self, forKey: .repositoryId)
+        repositoryName = try container.decodeIfPresent(String.self, forKey: .repositoryName)
         trackedFileId = try container.decodeIfPresent(String.self, forKey: .trackedFileId)
         compilationProgress = try container.decodeIfPresent(String.self, forKey: .compilationProgress)
         lastSyncError = try container.decodeIfPresent(String.self, forKey: .lastSyncError)
@@ -86,6 +96,7 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
         try container.encodeIfPresent(title, forKey: .title)
+        try container.encodeIfPresent(authors, forKey: .authors)
         try container.encodeIfPresent(pdfUrl, forKey: .pdfUrl)
         try container.encodeIfPresent(thumbnailUrl, forKey: .thumbnailUrl)
         try container.encodeIfPresent(isUpToDate, forKey: .isUpToDate)
@@ -93,6 +104,7 @@ nonisolated struct Paper: Codable, Identifiable, Equatable, Sendable {
         try container.encode(isPublic, forKey: .isPublic)
         try container.encodeIfPresent(shareSlug, forKey: .shareSlug)
         try container.encodeIfPresent(repositoryId, forKey: .repositoryId)
+        try container.encodeIfPresent(repositoryName, forKey: .repositoryName)
         try container.encodeIfPresent(trackedFileId, forKey: .trackedFileId)
         try container.encodeIfPresent(compilationProgress, forKey: .compilationProgress)
         try container.encodeIfPresent(lastSyncError, forKey: .lastSyncError)

@@ -5,7 +5,7 @@ import Combine
 @Observable
 @MainActor
 final class PaperViewModel: SubscribableViewModel {
-    typealias SubscriptionData = Paper
+    typealias SubscriptionData = Paper?
     var paper: Paper
     var subscriptionState: SubscriptionState = .loading
     var subscriptionGeneration = 0
@@ -16,38 +16,52 @@ final class PaperViewModel: SubscribableViewModel {
     }
     private(set) var buildNotice: String?
     private(set) var isTogglingPublic = false
+    /// The paper was deleted elsewhere, for example on the website.
+    private(set) var isRemoved = false
+    /// Called when the server no longer accepts this session.
+    var onSessionEnded: @MainActor () async -> Void = {}
+    private var missingPaperCheck: Task<Void, Never>?
     private let buildCoordinator: PaperBuildCoordinator
-    private let subscribe: @MainActor (String) -> AnyPublisher<Paper, Error>
+    private let subscribe: @MainActor (String) -> AnyPublisher<Paper?, Error>
+    private let hasValidSession: @MainActor () async throws -> Bool
+    private let setPublicAccess: @MainActor (String, Bool) async throws -> TogglePublicResult
 
     init(
         paper: Paper,
         buildCoordinator: PaperBuildCoordinator = .shared,
-        subscribe: (@MainActor (String) -> AnyPublisher<Paper, Error>)? = nil
+        subscribe: @escaping @MainActor (String) -> AnyPublisher<Paper?, Error> = { ConvexService.shared.subscribeToPaper(id: $0) },
+        hasValidSession: @escaping @MainActor () async throws -> Bool = { try await ConvexService.shared.hasValidSession() },
+        setPublicAccess: @escaping @MainActor (String, Bool) async throws -> TogglePublicResult = {
+            try await ConvexService.shared.setPaperPublic(id: $0, isPublic: $1)
+        }
     ) {
         self.paper = paper
         self.buildCoordinator = buildCoordinator
-        self.subscribe = subscribe ?? { id in
-            ConvexService.shared.subscribeToPaper(id: id).mapError { $0 as Error }.eraseToAnyPublisher()
-        }
+        self.subscribe = subscribe
+        self.hasValidSession = hasValidSession
+        self.setPublicAccess = setPublicAccess
     }
 
-    func createSubscriptionPublisher() -> AnyPublisher<Paper, Error> {
+    func createSubscriptionPublisher() -> AnyPublisher<Paper?, Error> {
         subscribe(paper.id)
     }
 
-    func handleSubscriptionData(_ data: Paper) {
-        onPaperUpdate(data)
+    func handleSubscriptionData(_ data: Paper?) {
+        missingPaperCheck?.cancel()
+        if let data {
+            paper = data
+            return
+        }
+        // An ended session looks the same as a deleted paper. Keep the document open until it is clear.
+        missingPaperCheck = Task {
+            await whenSessionIsKnown(check: hasValidSession) { isValid in
+                if isValid { isRemoved = true } else { await onSessionEnded() }
+            }
+        }
     }
 
-    func refresh() async {
-        isLoading = true
-        defer { isLoading = false }
-
-        do {
-            paper = try await ConvexService.shared.getPaper(id: paper.id)
-        } catch {
-            self.error = error.localizedDescription
-        }
+    func stopChecking() {
+        missingPaperCheck?.cancel()
     }
 
     func build(force: Bool = false) async {
@@ -67,42 +81,40 @@ final class PaperViewModel: SubscribableViewModel {
             }
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
-            self.error = error.localizedDescription
+            self.error = error.userMessage
             HapticManager.buildError()
         }
-    }
-
-    func onPaperUpdate(_ updatedPaper: Paper) {
-        paper = updatedPaper
     }
 
     func clearBuildNotice() {
         buildNotice = nil
     }
 
-    func updateMetadata(title: String?) async -> Bool {
+    /// The live subscription delivers the saved change.
+    func updateMetadata(title: String, authors: [String]) async -> Bool {
         isLoading = true
         defer { isLoading = false }
 
         do {
-            try await ConvexService.shared.updatePaper(id: paper.id, title: title)
-            await refresh()
+            try await ConvexService.shared.updatePaper(id: paper.id, title: title, authors: authors)
             return true
         } catch {
-            self.error = error.localizedDescription
+            self.error = error.userMessage
             return false
         }
     }
 
-    func togglePublic() async {
+    /// - Returns: the confirmed state, or nil if the change failed
+    func setPublic(_ isPublic: Bool) async -> TogglePublicResult? {
+        guard !isTogglingPublic else { return nil }
         isTogglingPublic = true
         defer { isTogglingPublic = false }
 
         do {
-            _ = try await ConvexService.shared.togglePaperPublic(id: paper.id)
-            await refresh()
+            return try await setPublicAccess(paper.id, isPublic)
         } catch {
-            self.error = error.localizedDescription
+            self.error = error.userMessage
+            return nil
         }
     }
 

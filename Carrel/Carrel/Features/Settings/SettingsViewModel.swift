@@ -196,7 +196,7 @@ final class SettingsViewModel {
                 restoreFailedPreference(\.paperUpdated, through: revision)
                 restoreFailedPreference(\.backgroundSync, through: revision)
                 restoreFailedPreference(\.updateCooldownMinutes, through: revision)
-                self.error = "Could not save notification settings. Unsaved changes were restored. \(error.localizedDescription)"
+                self.error = "Could not save notification settings. Unsaved changes were restored. \(error.userMessage)"
             }
             notificationFieldRevisions = notificationFieldRevisions.filter { $0.value > revision }
         }
@@ -247,7 +247,7 @@ final class SettingsViewModel {
         } catch {
             guard isCurrentSession(generation) else { return }
             backgroundRefreshDefault = previousValue
-            self.error = "Could not save the background refresh default. \(error.localizedDescription)"
+            self.error = "Could not save the background refresh default. \(error.userMessage)"
         }
     }
 
@@ -264,7 +264,7 @@ final class SettingsViewModel {
             }
         } catch {
             guard isCurrentSession(generation) else { return }
-            self.error = error.localizedDescription
+            self.error = error.userMessage
         }
     }
 
@@ -298,7 +298,7 @@ final class SettingsViewModel {
             await loadUser()
             await loadNotificationPreferences()
             guard isCurrentSession(generation) else { return }
-            self.error = "Could not delete your account. \(error.localizedDescription)"
+            self.error = "Could not delete your account. \(error.userMessage)"
         }
     }
 

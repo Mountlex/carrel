@@ -6,6 +6,7 @@ struct PaperCard: View {
     var isOffline: Bool = false
     var isCached: Bool = false
     var isPreviousVersionCached: Bool = false
+    var isKeptOffline: Bool = false
     @ScaledMetric(relativeTo: .subheadline) private var titleLineHeight: CGFloat = 17
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -21,8 +22,8 @@ struct PaperCard: View {
                     )
                 )
                 .overlay(alignment: .topTrailing) {
-                    // Show "available offline" indicator when offline and paper is cached
-                    if isOffline && (isCached || isPreviousVersionCached) {
+                    // Papers kept offline always show it. Other downloads only matter while offline.
+                    if isKeptOffline || (isOffline && (isCached || isPreviousVersionCached)) {
                         Image(systemName: "arrow.down.circle.fill")
                             .font(.body)
                             .foregroundStyle(.white.opacity(0.9))
@@ -79,7 +80,8 @@ struct PaperCard: View {
         let status = isSyncing ? "updating PDF" : statusAccessibilityLabel
         let offlineAvailable = (isOffline && isCached) ? ", available offline"
             : (isOffline && isPreviousVersionCached ? ", previous PDF available offline" : "")
-        return "\(title), \(status)\(offlineAvailable)"
+        let keptOffline = isKeptOffline && offlineAvailable.isEmpty ? ", kept offline" : ""
+        return "\(title), \(status)\(offlineAvailable)\(keptOffline)"
     }
 
     /// Accessibility label for the status indicator

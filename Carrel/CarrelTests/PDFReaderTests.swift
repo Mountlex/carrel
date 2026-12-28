@@ -167,6 +167,95 @@ struct PDFReaderTests {
         #expect(abs(restored.point.y - position.point.y) < 2)
     }
 
+    @Test func reopeningAPaperReturnsToTheSavedPosition() throws {
+        let suite = "reading-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let identity = PDFDownloadIdentity(accountID: "account", paperID: "paper")
+
+        let view = readerView()
+        let coordinator = PDFViewerContainer.Coordinator(positions: PDFReadingPositionStore(defaults: defaults))
+        coordinator.identity = identity
+        coordinator.observe(view)
+        coordinator.show(PDFDocument(data: pdfData()), in: view)
+        view.go(to: PDFDestination(page: try #require(view.document?.page(at: 2)), at: CGPoint(x: 0, y: 500)))
+        view.layoutIfNeeded()
+        let position = try #require(PDFReadingPosition(in: view))
+        coordinator.savePosition()
+
+        // The app was closed in between.
+        let reopened = readerView()
+        let next = PDFViewerContainer.Coordinator(positions: PDFReadingPositionStore(defaults: defaults))
+        next.identity = identity
+        next.observe(reopened)
+        next.show(PDFDocument(data: pdfData()), in: reopened)
+        let restored = try #require(PDFReadingPosition(in: reopened))
+        #expect(restored.pageIndex == 2)
+        #expect(abs(restored.point.y - position.point.y) < 2)
+    }
+
+    @Test func earlierVersionsDoNotChangeTheSavedPosition() throws {
+        let suite = "reading-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let view = readerView()
+        let coordinator = PDFViewerContainer.Coordinator(positions: PDFReadingPositionStore(defaults: defaults))
+        coordinator.observe(view)
+        coordinator.show(PDFDocument(data: pdfData()), in: view)
+        view.go(to: try #require(view.document?.page(at: 1)))
+        coordinator.savePosition()
+        #expect(defaults.data(forKey: "reading_positions") == nil)
+    }
+
+    @Test func readingPositionsAreLimitedAndClearedOnSignOut() throws {
+        let suite = "reading-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let view = readerView()
+        view.document = PDFDocument(data: pdfData())
+        let position = try #require(PDFReadingPosition(in: view))
+        let store = PDFReadingPositionStore(defaults: defaults, limit: 2)
+        let identities = ["a", "b", "c"].map { PDFDownloadIdentity(accountID: "account", paperID: $0) }
+        for identity in identities { store.save(position, for: identity) }
+        #expect(store.position(for: identities[0]) == nil)
+        #expect(PDFReadingPositionStore(defaults: defaults).position(for: identities[2]) == position)
+        store.clear()
+        #expect(PDFReadingPositionStore(defaults: defaults).position(for: identities[2]) == nil)
+    }
+
+    @Test func theControllerFollowsAndChangesThePage() throws {
+        let view = readerView()
+        let document = try #require(PDFDocument(data: pdfData()))
+        let root = PDFOutline()
+        let chapter = PDFOutline()
+        chapter.label = "Introduction"
+        chapter.destination = PDFDestination(page: try #require(document.page(at: 1)), at: CGPoint(x: 0, y: 700))
+        let section = PDFOutline()
+        section.label = "Results"
+        section.destination = PDFDestination(page: try #require(document.page(at: 3)), at: CGPoint(x: 0, y: 700))
+        chapter.insertChild(section, at: 0)
+        root.insertChild(chapter, at: 0)
+        document.outlineRoot = root
+        view.document = document
+        view.layoutIfNeeded()
+
+        let controller = PDFReaderController()
+        controller.attach(view)
+        #expect(controller.pageCount == 4)
+        #expect(controller.outline.map(\.title) == ["Introduction", "Results"])
+        #expect(controller.outline.map(\.level) == [0, 1])
+        #expect(controller.outline.map(\.pageIndex) == [1, 3])
+        controller.goToPage(2)
+        controller.updatePage()
+        #expect(controller.pageIndex == 2)
+        controller.goToPage(99)
+        controller.updatePage()
+        #expect(controller.pageIndex == 3)
+        controller.go(to: controller.outline[0])
+        controller.updatePage()
+        #expect(controller.pageIndex == 1)
+    }
+
     private func readerView() -> PDFView {
         let view = PDFView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         view.autoScales = true

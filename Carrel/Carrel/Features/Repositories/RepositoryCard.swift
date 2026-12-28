@@ -69,53 +69,26 @@ struct RepositoryCard: View {
                 }
             }
 
-            // Stats row
-            let statsLayout = dynamicTypeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
-                : AnyLayout(HStackLayout(spacing: 16))
-            statsLayout {
-                // Paper count
-                Label {
-                    Text("\(repository.paperCount)")
-                        .monospacedDigit()
-                } icon: {
-                    Image(systemName: "doc.text")
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 8) {
+                    counts
+                    if showsBackgroundRefreshBadge { backgroundRefreshStat("Background") }
+                    commitTime
                 }
-                .font(.subheadline)
-                .foregroundStyle(metadataColor)
-
-                // Error count (if any)
-                if repository.papersWithErrors > 0 {
-                    Label {
-                        Text("\(repository.papersWithErrors)")
-                            .monospacedDigit()
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle")
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(GlassTheme.error)
+            } else {
+                // Leave out the word "Background" before it has to wrap.
+                ViewThatFits(in: .horizontal) {
+                    statsRow(backgroundTitle: "Background")
+                    statsRow(backgroundTitle: nil)
                 }
+                .lineLimit(1)
+            }
 
-                if showsBackgroundRefreshBadge {
-                    Label("Background", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
-                        .font(.caption)
-                        .foregroundStyle(metadataColor)
-                }
-
-                if !dynamicTypeSize.isAccessibilitySize { Spacer() }
-
-                // Latest commit time
-                if let lastCommitTime = repository.lastCommitTime {
-                    HStack(spacing: 4) {
-                        Image(systemName: "clock")
-                            .font(.caption2)
-                            .foregroundStyle(metadataColor)
-                        Text(lastCommitTime.relativeFormatted)
-                            .monospacedDigit()
-                    }
+            if let failure {
+                Text(failure)
                     .font(.caption)
-                    .foregroundStyle(metadataColor)
-                }
+                    .foregroundStyle(GlassTheme.error)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
@@ -123,6 +96,53 @@ struct RepositoryCard: View {
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func statsRow(backgroundTitle: String?) -> some View {
+        HStack(spacing: 16) {
+            counts
+            if showsBackgroundRefreshBadge { backgroundRefreshStat(backgroundTitle) }
+            Spacer()
+            commitTime
+        }
+    }
+
+    @ViewBuilder
+    private var counts: some View {
+        stat("doc.text", "\(repository.paperCount)")
+            .font(.subheadline)
+            .foregroundStyle(metadataColor)
+        if repository.papersWithErrors > 0 {
+            stat("exclamationmark.triangle", "\(repository.papersWithErrors)")
+                .font(.subheadline)
+                .foregroundStyle(GlassTheme.error)
+        }
+    }
+
+    private func backgroundRefreshStat(_ title: String?) -> some View {
+        stat("clock.arrow.trianglehead.counterclockwise.rotate.90", title)
+            .font(.caption)
+            .foregroundStyle(metadataColor)
+    }
+
+    @ViewBuilder
+    private var commitTime: some View {
+        if let lastCommitTime = repository.lastCommitTime {
+            stat("clock", lastCommitTime.relativeFormatted)
+                .font(.caption)
+                .foregroundStyle(metadataColor)
+        }
+    }
+
+    private func stat(_ systemImage: String, _ text: String?) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: systemImage)
+            if let text { Text(text).monospacedDigit() }
+        }
+    }
+
+    private var failure: String? {
+        repository.syncStatus == .error && !isRefreshing ? repository.lastSyncError : nil
     }
 
     private var metadataColor: Color {
@@ -144,6 +164,7 @@ struct RepositoryCard: View {
         } else {
             components.append(statusAccessibilityLabel)
         }
+        if let failure { components.append(failure) }
 
         return components.joined(separator: ", ")
     }

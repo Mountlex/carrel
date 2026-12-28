@@ -12,6 +12,7 @@ struct PushRegistrationDependencies {
     var saveEnabledPreference: @MainActor (Bool) -> Void
     var isReady: @MainActor () -> Bool
     var waitForRetry: @MainActor (Duration) async throws -> Void
+    var loadEnabledPreference: @MainActor () async throws -> Bool = { throw CancellationError() }
 
     static let live = PushRegistrationDependencies(
         authorizationStatus: { await UNUserNotificationCenter.current().notificationSettings().authorizationStatus },
@@ -25,7 +26,8 @@ struct PushRegistrationDependencies {
         registerForRemoteNotifications: { UIApplication.shared.registerForRemoteNotifications() },
         saveEnabledPreference: { UserDefaults.standard.set($0, forKey: "notifications_enabled") },
         isReady: { NetworkMonitor.shared.isConnected && ConvexService.shared.isAuthenticated },
-        waitForRetry: { @MainActor delay in try await Task.sleep(for: delay) }
+        waitForRetry: { @MainActor delay in try await Task.sleep(for: delay) },
+        loadEnabledPreference: { try await ConvexService.shared.getNotificationPreferences().enabled }
     )
 }
 
@@ -39,7 +41,10 @@ final class PushNotificationManager {
     private var deviceToken: String?
     private var lastRegisteredToken: String?
     private var isAuthenticated = false
+    /// This device's copy of the account preference
     private var notificationsEnabled: Bool
+    private var hasAccountPreference = false
+    private var preferenceRevision = 0
     private var registrationTask: Task<Void, Never>?
     private var authenticationGeneration = 0
     private var registrationRevision = 0
@@ -99,9 +104,29 @@ final class PushNotificationManager {
     }
 
     func setNotificationsEnabled(_ enabled: Bool) {
+        hasAccountPreference = true
+        savePreference(enabled)
+        queueDeviceRegistration()
+    }
+
+    private func savePreference(_ enabled: Bool) {
+        preferenceRevision += 1
         notificationsEnabled = enabled
         registrationDependencies.saveEnabledPreference(enabled)
-        queueDeviceRegistration()
+    }
+
+    /// Read the preference of the signed-in account once, so that notifications work
+    /// without opening Settings first. This never asks for permission.
+    /// - Returns: whether the preference is known
+    private func loadAccountPreferenceIfNeeded(generation: Int) async -> Bool {
+        guard !hasAccountPreference else { return true }
+        let revision = preferenceRevision
+        guard let enabled = try? await registrationDependencies.loadEnabledPreference(),
+              isAuthenticated, authenticationGeneration == generation, preferenceRevision == revision
+        else { return hasAccountPreference }
+        hasAccountPreference = true
+        if notificationsEnabled != enabled { savePreference(enabled) }
+        return true
     }
 
     func registerForRemoteNotifications() {
@@ -116,6 +141,9 @@ final class PushNotificationManager {
             // completion from a request started under the previous account.
             lastRegisteredToken = nil
             registrationRevision += 1
+            // The next person to sign in here has their own preference.
+            hasAccountPreference = false
+            savePreference(false)
             return
         }
         queueDeviceRegistration()
@@ -147,7 +175,9 @@ final class PushNotificationManager {
             for attempt in 0..<3 {
                 guard !Task.isCancelled, isAuthenticated, authenticationGeneration == generation,
                       revision == registrationRevision, registrationDependencies.isReady() else { return }
-                if await reconcileDeviceRegistration(generation: generation) { return }
+                // "Off" may only mean that the preference could not be loaded. Do not remove the device for that.
+                let isKnown = await loadAccountPreferenceIfNeeded(generation: generation)
+                if isKnown || notificationsEnabled, await reconcileDeviceRegistration(generation: generation) { return }
                 guard attempt < 2, revision == registrationRevision else { return }
                 do { try await registrationDependencies.waitForRetry(.seconds(attempt == 0 ? 1 : 2)) }
                 catch { return }
@@ -181,11 +211,15 @@ final class PushNotificationManager {
         }
 
         do {
-            guard let token = ConvexService.shared.authToken, let account = SessionToken(token)?.userID else { return false }
+            guard ConvexService.shared.isAuthenticated, let token = ConvexService.shared.authToken,
+                  let account = SessionToken(token)?.userID else { return false }
             let papers = try await ConvexService.shared.refreshPapersOnce()
+            // An ended session also returns an empty list, which must not replace the saved papers.
+            if papers.isEmpty {
+                guard try await ConvexService.shared.hasValidSession() else { return false }
+            }
             guard isAuthenticated, ConvexService.shared.authToken == token, !Task.isCancelled else { return false }
-            try await LibraryStore.shared.save(papers, accountID: account)
-            return true
+            return try await LibraryStore.shared.save(papers, accountID: account)
         } catch {
             #if DEBUG
             print("PushNotificationManager: Background refresh failed: \(error)")

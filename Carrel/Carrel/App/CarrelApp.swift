@@ -19,6 +19,7 @@ struct CarrelApp: App {
             }
             .environment(authManager)
             .environment(appNavigation)
+            .onOpenURL { url in Task { await appNavigation.importPDF(from: url) } }
             .task {
                 // Start network monitoring
                 NetworkMonitor.shared.start()

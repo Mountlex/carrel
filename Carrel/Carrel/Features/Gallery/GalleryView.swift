@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct GalleryView: View {
     @Environment(AuthManager.self) private var authManager
@@ -16,7 +17,8 @@ struct GalleryView: View {
     @State private var pendingPaperLookupTask: Task<Void, Never>?
     @State private var pendingPaperLookupGeneration = 0
     @State private var searchText = ""
-    @State private var isOffline = false
+    @AppStorage("paper_sort_order") private var sortOrder: PaperSortOrder = .recent
+    @State private var isChoosingPDF = false
     @State private var retryRequest = 0
     @State private var paperUpdateTask: Task<Void, Never>?
     private let searchBarTopInset: CGFloat = 8
@@ -27,13 +29,11 @@ struct GalleryView: View {
             : [GridItem(.adaptive(minimum: 160, maximum: 240), spacing: 16)]
     }
 
-    /// Papers filtered by search text
-    private var filteredPapers: [Paper] {
-        let papers = viewModel.papers
-        if searchText.isEmpty { return papers }
-        return papers.filter { paper in
-            paper.title?.localizedCaseInsensitiveContains(searchText) ?? false
-        }
+    private var isOffline: Bool { !NetworkMonitor.shared.isConnected }
+
+    /// Papers matching the search text, in the chosen order
+    private var visiblePapers: [Paper] {
+        sortOrder.sorted(viewModel.papers.filter { $0.matches(searchText) })
     }
 
     private var operationStatus: (icon: String, text: String)? {
@@ -50,10 +50,10 @@ struct GalleryView: View {
         galleryContent(viewModel: viewModel)
             .background { GlassBackdrop() }
             .navigationTitle("Papers")
-            .searchable(text: $searchText, prompt: "Search papers")
+            .searchable(text: $searchText, prompt: "Search titles and authors")
             .safeAreaInset(edge: .top) {
                 VStack(spacing: 8) {
-                    if !viewModel.papers.isEmpty && viewModel.subscriptionState.needsRecovery {
+                    if !viewModel.papers.isEmpty && (viewModel.subscriptionState.needsRecovery || isOffline) {
                         ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true) { retryRequest += 1 }
                     }
                     if let operationStatus {
@@ -66,6 +66,21 @@ struct GalleryView: View {
                 .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: operationStatus?.text)
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu("Add", systemImage: "plus") {
+                        Button("Add PDF…", systemImage: "doc.badge.plus") { isChoosingPDF = true }
+                        Button("Add Repository…", systemImage: "folder.badge.plus") { appNavigation.addRepository() }
+                    }
+                    .accessibilityIdentifier("gallery_add")
+                }
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu("Sort", systemImage: "arrow.up.arrow.down") {
+                        Picker("Sort", selection: $sortOrder) {
+                            ForEach(PaperSortOrder.allCases) { Text($0.displayName).tag($0) }
+                        }
+                    }
+                    .accessibilityIdentifier("gallery_sort")
+                }
                 ToolbarItem(placement: .primaryAction) {
                     HStack(spacing: 4) {
                         Button {
@@ -122,10 +137,12 @@ struct GalleryView: View {
                 }
             }
             .task(id: "\(authManager.userID ?? "")-\(retryRequest)") {
+                viewModel.onSessionEnded = { _ = await authManager.refreshTokenSilently() }
                 await viewModel.loadCachedLibrary(userID: authManager.userID)
                 await viewModel.runSubscription()
             }
             .onDisappear {
+                viewModel.stopChecking()
                 cancelPaperOpening()
                 if !authManager.isAuthenticated { paperUpdateTask?.cancel() }
             }
@@ -166,13 +183,17 @@ struct GalleryView: View {
             } message: {
                 Text(viewModel.error ?? "Unknown error")
             }
-            .onReceive(NotificationCenter.default.publisher(for: .networkStatusChanged)) { notification in
-                if let connected = notification.object as? Bool {
-                    isOffline = !connected
+            .fileImporter(isPresented: $isChoosingPDF, allowedContentTypes: [.pdf]) { result in
+                switch result {
+                case .success(let url): Task { await appNavigation.importPDF(from: url) }
+                case .failure(let error): appNavigation.importError = error.localizedDescription
                 }
             }
+            .onChange(of: appNavigation.importedPDF?.id) { _, importID in
+                // The form to add the PDF cannot appear on top of an open paper.
+                if importID != nil { selectedPaper = nil }
+            }
             .onAppear {
-                isOffline = !NetworkMonitor.shared.isConnected
                 handlePendingPaperNavigation()
             }
             .onChange(of: appNavigation.pendingPaperID) { _, pendingID in
@@ -199,12 +220,12 @@ struct GalleryView: View {
             ConnectionStatusView(state: viewModel.subscriptionState) { retryRequest += 1 }
         } else if viewModel.papers.isEmpty {
             emptyState
-        } else if filteredPapers.isEmpty && !searchText.isEmpty {
+        } else if visiblePapers.isEmpty && !searchText.isEmpty {
             ContentUnavailableView.search(text: searchText)
         } else {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(filteredPapers) { paper in
+                    ForEach(visiblePapers) { paper in
                         let isDeletingPaper = viewModel.deletingPaperIds.contains(paper.id)
                         let isOpening = openingPaperId == paper.id
 
@@ -214,7 +235,8 @@ struct GalleryView: View {
                             isSyncing: viewModel.isPaperBuilding(paper),
                             isOffline: isOffline || authManager.isUsingCachedSession,
                             isCached: viewModel.isPaperCached(paper.id),
-                            isPreviousVersionCached: viewModel.isPreviousVersionCached(paper.id)
+                            isPreviousVersionCached: viewModel.isPreviousVersionCached(paper.id),
+                            isKeptOffline: viewModel.keptOfflinePaperIDs.contains(paper.id)
                         )
                         .scaleEffect(isOpening ? 0.97 : 1.0)
                         .opacity(isOpening ? 0.68 : 1.0)
@@ -225,23 +247,36 @@ struct GalleryView: View {
                         .accessibilityIdentifier("gallery_paper_card_\(paper.id)")
                         .accessibilityAddTraits(.isButton)
                         .contextMenu {
-                            Button {
-                                Task {
-                                    await viewModel.buildPaper(paper)
+                            if paper.canBuild {
+                                Button {
+                                    Task {
+                                        await viewModel.buildPaper(paper)
+                                    }
+                                } label: {
+                                    Label("Update PDF", systemImage: "arrow.clockwise")
                                 }
-                            } label: {
-                                Label("Update PDF", systemImage: "arrow.clockwise")
-                            }
-                            .disabled(viewModel.isPaperBuilding(paper))
+                                .disabled(viewModel.isPaperBuilding(paper))
 
-                            Button {
-                                Task {
-                                    await viewModel.buildPaper(paper, force: true)
+                                Button {
+                                    Task {
+                                        await viewModel.buildPaper(paper, force: true)
+                                    }
+                                } label: {
+                                    Label("Rebuild PDF", systemImage: "hammer")
                                 }
-                            } label: {
-                                Label("Rebuild PDF", systemImage: "hammer")
+                                .disabled(viewModel.isPaperBuilding(paper))
                             }
-                            .disabled(viewModel.isPaperBuilding(paper))
+
+                            if viewModel.keptOfflinePaperIDs.contains(paper.id) {
+                                Button("Stop Keeping Offline", systemImage: "arrow.down.circle.fill") {
+                                    Task { await viewModel.setKeptOffline(paper, false) }
+                                }
+                            } else {
+                                Button("Keep Offline", systemImage: "arrow.down.circle") {
+                                    Task { await viewModel.setKeptOffline(paper, true) }
+                                }
+                                .disabled(paper.pdfUrl == nil || viewModel.savingOfflinePaperIDs.contains(paper.id))
+                            }
 
                             Divider()
 
@@ -270,11 +305,13 @@ struct GalleryView: View {
         ContentUnavailableView {
             Label("No Papers", systemImage: "doc.text")
         } description: {
-            Text("Connect a repository to bring your papers into Carrel.")
+            Text("Add a repository to follow its papers, or add a PDF.")
         } actions: {
-            Link("Add Repository", destination: AuthManager.siteURL.appendingPathComponent("repositories"))
+            Button("Add Repository") { appNavigation.addRepository() }
                 .buttonStyle(.borderedProminent)
                 .foregroundStyle(GlassTheme.onAccent)
+            Button("Add PDF") { isChoosingPDF = true }
+                .frame(minHeight: 44)
         }
     }
 
@@ -360,10 +397,21 @@ struct GalleryView: View {
 
             do {
                 let paper = try await ConvexService.shared.getPaper(id: pendingPaperID)
+                // Nothing is returned for a deleted paper, but also for an ended session.
+                let isDeleted = if paper == nil { try await ConvexService.shared.hasValidSession() } else { false }
                 guard !Task.isCancelled, pendingPaperLookupGeneration == generation,
                       authManager.isAuthenticated, authManager.userID == accountID,
                       appNavigation.selectedTab == .papers,
                       appNavigation.pendingPaperID == pendingPaperID else { return }
+                guard let paper else {
+                    appNavigation.consumePendingPaper(id: pendingPaperID)
+                    if isDeleted {
+                        viewModel.toastMessage = ToastMessage(text: "This paper is no longer in your library", type: .info)
+                    } else {
+                        _ = await authManager.refreshTokenSilently()
+                    }
+                    return
+                }
                 if openPaper(paper, buildOnOpen: appNavigation.pendingPaperBuildOnOpen) {
                     appNavigation.consumePendingPaper(id: pendingPaperID)
                 }

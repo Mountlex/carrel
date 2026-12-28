@@ -32,6 +32,48 @@ enum ConvexAuthError: Error {
     case noToken
 }
 
+nonisolated extension Publisher {
+    /// The SDK reports values and errors from its own thread. Move them to the main
+    /// thread before any closure that belongs to the main actor can run.
+    func deliveredOnMain() -> AnyPublisher<Output, Error> {
+        receive(on: DispatchQueue.main)
+            .mapError { @Sendable error in error as Error }
+            .eraseToAnyPublisher()
+    }
+}
+
+/// Lets everyone who asks for the same thing at the same time share one request.
+@MainActor
+final class SharedReads {
+    private struct Read {
+        let task: Any
+        let cancel: () -> Void
+    }
+    private var reads: [String: Read] = [:]
+
+    func value<T: Sendable>(for key: String, read: @escaping @MainActor () async throws -> T) async throws -> T {
+        let task: Task<T, Error>
+        if let running = reads[key]?.task as? Task<T, Error> {
+            task = running
+        } else {
+            task = Task { try await read() }
+            reads[key] = Read(task: task, cancel: { task.cancel() })
+        }
+        defer { if reads[key]?.task as? Task<T, Error> == task { reads[key] = nil } }
+        let value = try await task.value
+        // The answer may already have arrived when the reader, or the whole session, was cancelled.
+        if task.isCancelled { throw CancellationError() }
+        try Task.checkCancellation()
+        return value
+    }
+
+    /// Stop everything started for the previous account. Later readers must not receive its answers.
+    func reset() {
+        for read in reads.values { read.cancel() }
+        reads = [:]
+    }
+}
+
 /// Main service for interacting with Convex backend using the official Swift SDK.
 /// Provides real-time subscriptions and direct mutation/action calls.
 @MainActor
@@ -50,6 +92,7 @@ final class ConvexService: ObservableObject {
     /// Whether the user is currently authenticated
     @Published private(set) var isAuthenticated = false
 
+    private let reads = SharedReads()
     private var authGeneration = 0
     private var authOperation: Task<Bool, Never>?
     private var authStateCancellable: AnyCancellable?
@@ -138,6 +181,7 @@ final class ConvexService: ObservableObject {
     }
 
     func clearAuth() async {
+        reads.reset()
         authGeneration += 1
         let generation = authGeneration
         authToken = nil
@@ -161,7 +205,7 @@ final class ConvexService: ObservableObject {
                 Task { @MainActor in request.cancel() }
             }
             request.cancellable = publisher
-                .mapError { $0 as Error }
+                .deliveredOnMain()
                 .timeout(.milliseconds(Int(timeout * 1000)), scheduler: DispatchQueue.main, customError: { URLError(.timedOut) })
                 .first()
                 .sink(receiveCompletion: { completion in
@@ -179,6 +223,17 @@ final class ConvexService: ObservableObject {
         throw URLError(.badServerResponse)
     }
 
+    private func query<T: Decodable & Sendable>(_ name: String, with args: [String: String] = [:]) -> AnyPublisher<T, Error> {
+        client.subscribe(to: name, with: args, yielding: T.self).deliveredOnMain()
+    }
+
+    /// Run a query once. The SDK can lose the first answer of a query that is already open,
+    /// so do not use this for content with a live subscription: that delivers every change itself.
+    private func read<T: Decodable & Sendable>(_ name: String, with args: [String: String] = [:]) async throws -> T {
+        let key = ([name] + args.sorted { $0.key < $1.key }.flatMap { [$0.key, $0.value] }).joined(separator: "\n")
+        return try await reads.value(for: key) { try await Self.firstValue(from: self.query(name, with: args)) }
+    }
+
     func deleteAccount() async throws {
         let _: DeleteAccountResult = try await client.mutation("users:deleteAccount")
     }
@@ -186,28 +241,26 @@ final class ConvexService: ObservableObject {
     // MARK: - Papers
 
     /// Subscribe to the list of papers (real-time updates)
-    func subscribeToPapers() -> AnyPublisher<[Paper], ClientError> {
+    func subscribeToPapers() -> AnyPublisher<[Paper], Error> {
         #if DEBUG
         print("ConvexService: Creating subscription to papers:listMine")
         #endif
-        return client.subscribe(to: "papers:listMine", yielding: [Paper].self)
-            .eraseToAnyPublisher()
+        return query("papers:listMine")
     }
 
     /// Fetch papers once (used for background refresh)
     func refreshPapersOnce() async throws -> [Paper] {
-        try await Self.firstValue(from: client.subscribe(to: "papers:listMine", yielding: [Paper].self))
+        try await read("papers:listMine")
     }
 
-    /// Get a single paper by ID (uses subscription to get one-time value)
-    func getPaper(id: String) async throws -> Paper {
-        try await Self.firstValue(from: client.subscribe(to: "papers:get", with: ["id": id], yielding: Paper.self))
+    /// Get a single paper by ID. Nil when it no longer exists or the session has ended.
+    func getPaper(id: String) async throws -> Paper? {
+        try await read("papers:get", with: ["id": id])
     }
 
-    /// Subscribe to a single paper for real-time updates
-    func subscribeToPaper(id: String) -> AnyPublisher<Paper, ClientError> {
-        client.subscribe(to: "papers:get", with: ["id": id], yielding: Paper.self)
-            .eraseToAnyPublisher()
+    /// Subscribe to a single paper for real-time updates. Nil has the same meaning as in `getPaper`.
+    func subscribeToPaper(id: String) -> AnyPublisher<Paper?, Error> {
+        query("papers:get", with: ["id": id])
     }
 
     /// Build/sync a paper
@@ -223,31 +276,79 @@ final class ConvexService: ObservableObject {
     }
 
     /// Update paper metadata
-    func updatePaper(id: String, title: String?) async throws {
-        var args: [String: String] = ["id": id]
-        if let title = title {
-            args["title"] = title
-        }
+    func updatePaper(id: String, title: String, authors: [String]) async throws {
+        let args: [String: ConvexEncodable?] = [
+            "id": id,
+            "title": title,
+            "authors": authors.map { $0 as ConvexEncodable? },
+        ]
         let _: EmptyResult? = try await client.mutation("papers:update", with: args)
     }
 
-    /// Toggle paper public status
-    func togglePaperPublic(id: String) async throws -> TogglePublicResult {
-        try await client.mutation("papers:togglePublic", with: ["id": id])
+    /// Share a paper with a public link, or make it private
+    func setPaperPublic(id: String, isPublic: Bool) async throws -> TogglePublicResult {
+        try await client.mutation("papers:togglePublic", with: ["id": id, "isPublic": isPublic])
+    }
+
+    /// Add a PDF that does not belong to a repository
+    /// - Returns: the ID of the new paper
+    func addUploadedPaper(userID: String, title: String, pdfStorageID: String, thumbnailStorageID: String?, fileSize: Int) async throws -> String {
+        var args: [String: ConvexEncodable?] = [
+            "userId": userID,
+            "title": title,
+            "pdfStorageId": pdfStorageID,
+            "fileSize": Double(fileSize),
+        ]
+        if let thumbnailStorageID { args["thumbnailStorageId"] = thumbnailStorageID }
+        return try await client.mutation("papers:uploadPdf", with: args)
+    }
+
+    /// Store a file for `addUploadedPaper`
+    /// - Returns: the storage ID of the file
+    func uploadFile(_ data: Data, contentType: String) async throws -> String {
+        let address: String = try await client.mutation("papers:generateUploadUrl")
+        guard let url = URL(string: address) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, timeoutInterval: 60)
+        request.httpMethod = "POST"
+        request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        let (body, response) = try await URLSession.shared.upload(for: request, from: data)
+        guard let status = (response as? HTTPURLResponse)?.statusCode, (200...299).contains(status) else {
+            throw URLError(.badServerResponse)
+        }
+        return try JSONDecoder().decode(StoredFile.self, from: body).storageId
+    }
+
+    /// Saved earlier builds of a paper, newest first
+    func listPaperVersions(paperID: String) async throws -> [PaperVersion] {
+        try await read("papers:listVersions", with: ["paperId": paperID])
+    }
+
+    /// Keep or release an earlier build when old versions are cleaned up
+    func setVersionPinned(id: String, pinned: Bool) async throws -> Bool {
+        let result: ToggleVersionPinnedResult = try await client.mutation(
+            "papers:toggleVersionPinned", with: ["versionId": id, "pinned": pinned]
+        )
+        return result.pinned
     }
 
     // MARK: - User
 
     /// Get the current user's profile
     func getViewer() async throws -> User? {
-        try await Self.firstValue(from: client.subscribe(to: "users:viewer", yielding: User?.self))
+        try await read("users:viewer")
+    }
+
+    /// Queries answer an ended session with an empty list or nil instead of an error.
+    /// Check this before treating missing content as deleted.
+    func hasValidSession() async throws -> Bool {
+        try await getViewer() != nil
     }
 
     // MARK: - Notifications
 
     /// Fetch notification preferences for the current user
     func getNotificationPreferences() async throws -> NotificationPreferences {
-        try await Self.firstValue(from: client.subscribe(to: "notifications:getNotificationPreferences", yielding: NotificationPreferences.self))
+        try await read("notifications:getNotificationPreferences")
     }
 
     /// Update notification preferences for the current user
@@ -323,10 +424,31 @@ final class ConvexService: ObservableObject {
     // MARK: - Repositories
 
     /// Subscribe to repositories list (requires userId from viewer)
-    func subscribeToRepositories(userId: String) -> AnyPublisher<[Repository], ClientError> {
-        client.subscribe(to: "repositories:list", with: ["userId": userId], yielding: [Repository].self)
+    func subscribeToRepositories(userId: String) -> AnyPublisher<[Repository], Error> {
+        query("repositories:list", with: ["userId": userId])
             .removeDuplicates()
             .eraseToAnyPublisher()
+    }
+
+    /// Repositories of the connected GitHub or GitLab account
+    func listAccountRepositories(_ provider: RepositoryProvider) async throws -> [AccountRepository] {
+        try await client.action(provider == .gitlab ? "git:listUserGitLabRepos" : "git:listUserRepos")
+    }
+
+    /// Look up a repository by its link
+    func fetchRepositoryInfo(gitUrl: String) async throws -> RepositoryInfo {
+        try await client.action("git:fetchRepoInfo", with: ["gitUrl": gitUrl])
+    }
+
+    /// Add a repository to the account
+    /// - Returns: the ID of the new repository
+    func addRepository(userID: String, gitUrl: String, name: String, defaultBranch: String) async throws -> String {
+        try await client.mutation("repositories:add", with: [
+            "userId": userID,
+            "gitUrl": gitUrl,
+            "name": name,
+            "defaultBranch": defaultBranch,
+        ])
     }
 
     /// Delete a repository (cascades to papers and tracked files)
@@ -405,7 +527,7 @@ final class ConvexService: ObservableObject {
 
     /// List tracked files for a repository
     func listTrackedFiles(repositoryId: String) async throws -> [TrackedFileInfo] {
-        try await Self.firstValue(from: client.subscribe(to: "papers:listTrackedFiles", with: ["repositoryId": repositoryId], yielding: [TrackedFileInfo].self))
+        try await read("papers:listTrackedFiles", with: ["repositoryId": repositoryId])
     }
 }
 
@@ -420,9 +542,33 @@ nonisolated struct TogglePublicResult: Codable, Sendable {
 }
 
 nonisolated struct CheckAllResult: Codable, Sendable {
-    let checked: Int
+    let checked: Int?
     let updated: Int
     let failed: Int
+}
+
+extension CheckAllResult {
+    var toast: ToastMessage {
+        if failed > 0 {
+            let subject = failed == 1 ? "1 repository" : "\(failed) repositories"
+            return ToastMessage(text: "\(subject) couldn’t be checked. See Repositories for details.", type: .error)
+        }
+        // The server leaves the count out when the account has no repositories.
+        guard let checked else { return ToastMessage(text: "No repositories to check", type: .info) }
+        if checked == 0 { return ToastMessage(text: "All repositories were checked recently", type: .info) }
+        if updated > 0 {
+            return ToastMessage(text: updated == 1 ? "1 repository updated" : "\(updated) repositories updated", type: .success)
+        }
+        return ToastMessage(text: "All repositories up to date", type: .info)
+    }
+}
+
+nonisolated private struct ToggleVersionPinnedResult: Decodable, Sendable {
+    let pinned: Bool
+}
+
+nonisolated private struct StoredFile: Decodable {
+    let storageId: String
 }
 
 nonisolated struct RefreshRepositoryResult: Codable, Sendable {

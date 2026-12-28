@@ -104,8 +104,10 @@ final class AddPaperFromRepoViewModel {
             hasLoadedFiles = true
         } catch {
             guard !Task.isCancelled, requestID == loadRequestID else { return }
-            loadError = error.localizedDescription
+            loadError = error.userMessage
+            #if DEBUG
             print("AddPaperFromRepoViewModel: Failed to load files: \(error)")
+            #endif
         }
     }
 

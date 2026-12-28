@@ -46,6 +46,8 @@ struct PaperStatusIndicator: View {
                 .font(.subheadline)
         }
         .foregroundStyle(statusColor)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(showsDownloadedIndicator ? "\(statusText), downloaded" : statusText)
     }
 
     @ViewBuilder

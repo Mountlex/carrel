@@ -128,7 +128,7 @@ struct PaperBuildTests {
 
         #expect(reader.isBuilding)
         #expect(gallery.isPaperBuilding(paper))
-        reader.onPaperUpdate(paper)
+        reader.handleSubscriptionData(paper)
         #expect(reader.isBuilding, "An initial idle subscription value must not clear an in-flight action")
         await reader.build(force: true)
         #expect(reader.buildNotice == "This paper is already building")
@@ -186,7 +186,7 @@ struct PaperBuildTests {
 
     private func paper(id: String, buildStatus: String = "idle") throws -> Paper {
         let data = try JSONSerialization.data(withJSONObject: [
-            "_id": id, "isUpToDate": false, "buildStatus": buildStatus,
+            "_id": id, "isUpToDate": false, "buildStatus": buildStatus, "repositoryId": "repository", "trackedFileId": "file",
         ])
         return try JSONDecoder().decode(Paper.self, from: data)
     }

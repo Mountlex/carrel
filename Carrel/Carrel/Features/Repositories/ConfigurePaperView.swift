@@ -64,12 +64,15 @@ struct ConfigurePaperSheet: View {
                                     }
 
                                 if isTexFile {
-                                    Picker("Compiler", selection: $viewModel.compiler) {
-                                        ForEach(Compiler.allCases) { compiler in
-                                            Text(compiler.displayName).tag(compiler)
+                                    LabeledContent("Compiler") {
+                                        Picker("Compiler", selection: $viewModel.compiler) {
+                                            ForEach(Compiler.allCases) { compiler in
+                                                Text(compiler.displayName).tag(compiler)
+                                            }
                                         }
+                                        .pickerStyle(.menu)
+                                        .labelsHidden()
                                     }
-                                    .pickerStyle(.menu)
                                 }
                             }
                             .disabled(viewModel.isAdding || viewModel.createdPaperID != nil)

@@ -12,6 +12,8 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
     let lastCommitTime: Date?
     let lastCommitAuthor: String?
     let backgroundRefreshEnabled: Bool?
+    /// Why the last check failed, written for the user
+    let lastSyncError: String?
     // Enriched fields from backend query
     let paperSyncStatus: PaperSyncStatus
     let paperCount: Int
@@ -22,7 +24,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         case name, gitUrl, provider, defaultBranch, syncStatus
         case lastSyncedAt, lastCommitHash, lastCommitTime, lastCommitAuthor
         case paperSyncStatus, paperCount, papersWithErrors
-        case backgroundRefreshEnabled
+        case backgroundRefreshEnabled, lastSyncError
     }
 
     init(
@@ -37,6 +39,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         lastCommitTime: Date?,
         lastCommitAuthor: String?,
         backgroundRefreshEnabled: Bool?,
+        lastSyncError: String? = nil,
         paperSyncStatus: PaperSyncStatus,
         paperCount: Int,
         papersWithErrors: Int
@@ -52,6 +55,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         self.lastCommitTime = lastCommitTime
         self.lastCommitAuthor = lastCommitAuthor
         self.backgroundRefreshEnabled = backgroundRefreshEnabled
+        self.lastSyncError = lastSyncError
         self.paperSyncStatus = paperSyncStatus
         self.paperCount = paperCount
         self.papersWithErrors = papersWithErrors
@@ -90,7 +94,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
             Bool.self,
             forKey: .backgroundRefreshEnabled
         )
-
+        lastSyncError = try container.decodeIfPresent(String.self, forKey: .lastSyncError)
     }
 }
 
@@ -108,6 +112,7 @@ extension Repository {
             lastCommitTime: lastCommitTime,
             lastCommitAuthor: lastCommitAuthor,
             backgroundRefreshEnabled: backgroundRefreshEnabled,
+            lastSyncError: lastSyncError,
             paperSyncStatus: paperSyncStatus,
             paperCount: paperCount,
             papersWithErrors: papersWithErrors
@@ -166,6 +171,23 @@ nonisolated enum PaperSyncStatus: String, Codable, Sendable {
     }
 }
 
+/// A repository offered by the user's GitHub or GitLab account.
+nonisolated struct AccountRepository: Decodable, Identifiable, Equatable, Sendable {
+    let name: String
+    let fullName: String
+    let url: String
+    let description: String?
+    let isPrivate: Bool
+    let defaultBranch: String
+
+    var id: String { url }
+}
+
+nonisolated struct RepositoryInfo: Decodable, Equatable, Sendable {
+    let name: String
+    let defaultBranch: String
+}
+
 // MARK: - Preview Support
 
 extension Repository {
@@ -218,6 +240,7 @@ extension Repository {
             "provider": "overleaf",
             "defaultBranch": "master",
             "syncStatus": "error",
+            "lastSyncError": "Overleaf authentication failed. Update your Overleaf Git token on the Carrel website and retry.",
             "lastSyncedAt": 1704067200000,
             "paperSyncStatus": "needs_sync",
             "paperCount": 3,

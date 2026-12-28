@@ -101,6 +101,65 @@ struct PushRegistrationTests {
         #expect(fixture.serverTokens.isEmpty)
     }
 
+    @Test func signingInAppliesTheAccountPreferenceWithoutOpeningSettings() async throws {
+        let fixture = PushRegistrationFixture()
+        fixture.accountPreference = true
+        let manager = fixture.makeManager()
+        manager.setAuthenticated(true)
+        manager.updateDeviceToken(Data([6]))
+        try await waitUntil { fixture.serverTokens == ["06"] }
+        #expect(fixture.savedPreference == true)
+        manager.retryRegistrationIfNeeded()
+        for _ in 0..<20 { await Task.yield() }
+        #expect(fixture.preferenceLoads == 1)
+    }
+
+    @Test func aFailedPreferenceLoadIsRetriedAndNeverRemovesTheDevice() async throws {
+        let fixture = PushRegistrationFixture()
+        fixture.accountPreference = true
+        fixture.preferenceFailuresRemaining = 2
+        let manager = fixture.makeManager()
+        manager.updateDeviceToken(Data([9]))
+        manager.setAuthenticated(true)
+        try await waitUntil { fixture.serverTokens == ["09"] }
+        #expect(fixture.preferenceLoads == 3)
+        #expect(fixture.events == ["register:09"])
+    }
+
+    @Test func anotherAccountDoesNotInheritThePreviousPreference() async throws {
+        let fixture = PushRegistrationFixture()
+        fixture.accountPreference = true
+        let manager = fixture.makeManager()
+        manager.setAuthenticated(true)
+        manager.updateDeviceToken(Data([7]))
+        try await waitUntil { fixture.serverTokens == ["07"] }
+        manager.setAuthenticated(false)
+        #expect(fixture.savedPreference == false)
+
+        fixture.serverTokens = []
+        fixture.accountPreference = false
+        manager.setAuthenticated(true)
+        try await waitUntil { fixture.preferenceLoads == 2 }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(fixture.serverTokens.isEmpty)
+        #expect(fixture.registrationAttempts == 1)
+    }
+
+    @Test func aChangeInSettingsWinsOverALateAccountPreference() async throws {
+        let fixture = PushRegistrationFixture()
+        fixture.accountPreference = false
+        fixture.holdPreference = true
+        let manager = fixture.makeManager()
+        manager.setAuthenticated(true)
+        manager.updateDeviceToken(Data([8]))
+        try await waitUntil { fixture.pendingPreference != nil }
+        manager.setNotificationsEnabled(true)
+        fixture.pendingPreference?.resume()
+        fixture.pendingPreference = nil
+        try await waitUntil { fixture.serverTokens == ["08"] }
+        #expect(fixture.savedPreference == true)
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<1_000 {
             if condition() { return }
@@ -126,6 +185,13 @@ private final class PushRegistrationFixture {
     var retryDelays: [Duration] = []
     var holdRetry = false
     var pendingRetry: CheckedContinuation<Void, Never>?
+    /// Nil when the account preference cannot be loaded
+    var accountPreference: Bool?
+    var savedPreference: Bool?
+    var preferenceLoads = 0
+    var preferenceFailuresRemaining = 0
+    var holdPreference = false
+    var pendingPreference: CheckedContinuation<Void, Never>?
 
     func makeManager() -> PushNotificationManager {
         PushNotificationManager(notificationsEnabled: false, registrationDependencies: PushRegistrationDependencies(
@@ -153,7 +219,7 @@ private final class PushRegistrationFixture {
                 if self.failRemovalResponse { throw URLError(.networkConnectionLost) }
             },
             registerForRemoteNotifications: {},
-            saveEnabledPreference: { _ in },
+            saveEnabledPreference: { self.savedPreference = $0 },
             isReady: {
                 self.readinessChecks += 1
                 return self.isReady
@@ -166,6 +232,19 @@ private final class PushRegistrationFixture {
                 } else {
                     await Task.yield()
                 }
+            },
+            loadEnabledPreference: {
+                self.preferenceLoads += 1
+                if self.holdPreference {
+                    self.holdPreference = false
+                    await withCheckedContinuation { self.pendingPreference = $0 }
+                }
+                if self.preferenceFailuresRemaining > 0 {
+                    self.preferenceFailuresRemaining -= 1
+                    throw URLError(.timedOut)
+                }
+                guard let preference = self.accountPreference else { throw URLError(.networkConnectionLost) }
+                return preference
             }
         ))
     }

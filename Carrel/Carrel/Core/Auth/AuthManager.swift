@@ -163,6 +163,7 @@ final class AuthManager {
         await LibraryStore.shared.clear(accountID: previousAccount)
         await PDFCache.shared.clearCache()
         await ThumbnailCache.shared.clearCache()
+        PDFReadingPositionStore.shared.clear()
         isLoading = false
         retryPendingRevocations()
     }

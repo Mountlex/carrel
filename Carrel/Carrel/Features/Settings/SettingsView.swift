@@ -208,7 +208,7 @@ struct SettingsView: View {
             Divider()
             LabeledContent("Preview Images", value: formatBytes(thumbnailCacheSize))
             Divider()
-            Text("Downloaded files let you read papers offline. Removing them frees space on this device.")
+            Text("Downloaded files let you read papers offline. Removing them frees space on this device, including papers you keep offline.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Button {
@@ -241,7 +241,7 @@ struct SettingsView: View {
                     }
                 }
             } message: {
-                Text("You will need an internet connection to download these PDFs and preview images again. Your papers and repositories will remain in your account.")
+                Text("This includes papers you keep offline. You will need an internet connection to download them again. Your papers and repositories will remain in your account.")
             }
         }
     }
@@ -317,16 +317,19 @@ struct SettingsView: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 6) {
-                Picker(
-                    "Update Notification Frequency",
-                    selection: intPreferenceBinding(\.updateCooldownMinutes, viewModel: viewModel)
-                ) {
-                    ForEach(updateCooldownOptions, id: \.self) { minutes in
-                        Text(updateCooldownLabel(minutes))
-                            .tag(minutes)
+                LabeledContent("Update Notification Frequency") {
+                    Picker(
+                        "Update Notification Frequency",
+                        selection: intPreferenceBinding(\.updateCooldownMinutes, viewModel: viewModel)
+                    ) {
+                        ForEach(updateCooldownOptions, id: \.self) { minutes in
+                            Text(updateCooldownLabel(minutes))
+                                .tag(minutes)
+                        }
                     }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                 }
-                .pickerStyle(.menu)
                 .disabled(
                     !viewModel.notificationPreferences.enabled
                     || !viewModel.notificationPreferences.paperUpdated
@@ -337,8 +340,6 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            Divider()
         }
         .tint(GlassTheme.accent)
     }
@@ -431,7 +432,10 @@ struct SettingsView: View {
                         Image(systemName: "arrow.up.right")
                             .font(.caption)
                             .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .foregroundStyle(.primary)
             }

@@ -143,7 +143,7 @@ final class PDFReaderState {
         } catch {
             guard !Task.isCancelled, generation == requestGeneration else { return }
             self.error = isConnected
-                ? error.localizedDescription
+                ? error.userMessage
                 : "This PDF hasn’t been downloaded yet. Connect to the internet to open it."
         }
     }
@@ -171,9 +171,13 @@ struct PDFReaderView: View {
     let url: URL
     let revision: Date
     let findRequest: Int
+    /// Off for earlier versions, which must not replace the paper's download or reading position.
+    var isCurrentVersion = true
     var onLoaded: ((URL) -> Void)?
 
     @State private var reader = PDFReaderState()
+    @State private var controller = PDFReaderController()
+    @State private var isShowingNavigator = false
     @State private var retryAttempt = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(AuthManager.self) private var authManager
@@ -187,6 +191,11 @@ struct PDFReaderView: View {
         let accountID: String?
     }
 
+    private var identity: PDFDownloadIdentity? {
+        guard isCurrentVersion else { return nil }
+        return authManager.userID.map { PDFDownloadIdentity(accountID: $0, paperID: paperID) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if reader.document != nil && (reader.isLoading || reader.error != nil) {
@@ -194,23 +203,43 @@ struct PDFReaderView: View {
             }
             ZStack {
                 // Keep the same PDFView mounted, including when connectivity changes.
-                PDFViewerContainer(document: reader.document, findRequest: findRequest)
+                PDFViewerContainer(document: reader.document, findRequest: findRequest, controller: controller, identity: identity)
                     .opacity(reader.document == nil ? 0 : 1)
                     .accessibilityHidden(reader.document == nil)
                 if reader.document == nil {
                     openingStatus
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                if reader.document != nil, controller.pageCount > 1 { pageButton }
+            }
         }
+        .sheet(isPresented: $isShowingNavigator) { PDFNavigatorSheet(controller: controller) }
         .background(Color(uiColor: .secondarySystemBackground))
         .task(id: LoadRequest(paperID: paperID, url: url, revision: revision, isConnected: NetworkMonitor.shared.isConnected, retryAttempt: retryAttempt, accountID: authManager.userID)) {
-            let identity = authManager.userID.map { PDFDownloadIdentity(accountID: $0, paperID: paperID) }
             await reader.load(url: url, isConnected: NetworkMonitor.shared.isConnected, identity: identity, revision: revision)
         }
         .onChange(of: reader.loadedURL) { _, loadedURL in
             if let loadedURL { onLoaded?(loadedURL) }
         }
         .onDisappear { reader.cancel() }
+    }
+
+    private var pageButton: some View {
+        Button {
+            isShowingNavigator = true
+        } label: {
+            Text("\(controller.pageIndex + 1) / \(controller.pageCount)")
+                .font(.footnote.weight(.medium))
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+        }
+        .buttonStyle(.capsuleLiquidGlass)
+        .padding(12)
+        .accessibilityLabel("Page \(controller.pageIndex + 1) of \(controller.pageCount)")
+        .accessibilityHint("Go to a page or section")
+        .accessibilityIdentifier("reader_page_button")
     }
 
     @ViewBuilder
@@ -261,7 +290,7 @@ struct PDFReaderView: View {
 }
 
 /// Page-relative coordinates keep the reading location meaningful across rebuilt PDFs.
-struct PDFReadingPosition {
+struct PDFReadingPosition: Codable, Equatable {
     let pageIndex: Int
     let point: CGPoint
     let scaleFactor: CGFloat
@@ -309,6 +338,9 @@ struct PDFReadingPosition {
 struct PDFViewerContainer: UIViewRepresentable {
     let document: PDFDocument?
     let findRequest: Int
+    var controller: PDFReaderController?
+    /// The reading position is remembered for this paper. Nil leaves saved positions alone.
+    var identity: PDFDownloadIdentity?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -318,10 +350,13 @@ struct PDFViewerContainer: UIViewRepresentable {
         view.autoScales = true
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
+        context.coordinator.observe(view)
         return view
     }
 
     func updateUIView(_ view: PDFView, context: Context) {
+        context.coordinator.controller = controller
+        context.coordinator.identity = identity
         context.coordinator.show(document, in: view)
         if document != nil, findRequest != context.coordinator.lastFindRequest {
             context.coordinator.lastFindRequest = findRequest
@@ -329,15 +364,51 @@ struct PDFViewerContainer: UIViewRepresentable {
         }
     }
 
-    class Coordinator {
+    static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
+        coordinator.savePosition()
+    }
+
+    class Coordinator: NSObject {
         var lastFindRequest = 0
+        var controller: PDFReaderController?
+        var identity: PDFDownloadIdentity?
+        private let positions: PDFReadingPositionStore
+        private weak var view: PDFView?
+        private var isShowingDocument = false
+
+        init(positions: PDFReadingPositionStore = .shared) {
+            self.positions = positions
+        }
+
+        func observe(_ view: PDFView) {
+            self.view = view
+            let center = NotificationCenter.default
+            center.addObserver(self, selector: #selector(pageChanged), name: .PDFViewPageChanged, object: view)
+            center.addObserver(self, selector: #selector(savePosition), name: UIApplication.willResignActiveNotification, object: nil)
+        }
+
+        @objc private func pageChanged() {
+            // PDFKit can report this during a SwiftUI update, which must not change observed state.
+            Task { controller?.updatePage() }
+            savePosition()
+        }
+
+        @objc func savePosition() {
+            guard !isShowingDocument, let identity, let view, !view.bounds.isEmpty, let position = PDFReadingPosition(in: view) else { return }
+            positions.save(position, for: identity)
+        }
 
         func show(_ document: PDFDocument?, in view: PDFView) {
             guard view.document !== document else { return }
-            let position = PDFReadingPosition(in: view)
+            // Showing the document reports its first page. That must not replace the saved position.
+            isShowingDocument = true
+            defer { isShowingDocument = false }
+            let position = PDFReadingPosition(in: view) ?? identity.flatMap { positions.position(for: $0) }
             view.document = document
             view.layoutIfNeeded()
             position?.restore(in: view)
+            guard document != nil else { return }
+            Task { controller?.attach(view) }
         }
     }
 }

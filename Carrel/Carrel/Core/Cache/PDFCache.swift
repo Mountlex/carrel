@@ -21,6 +21,11 @@ nonisolated struct DownloadedPDF: Sendable {
 nonisolated private struct PDFDownloadReference: Codable, Equatable {
     let url: URL
     let revision: Date?
+
+    func isAtLeastAsNew(as other: Date?) -> Bool {
+        guard let revision else { return false }
+        return other.map { $0 <= revision } ?? true
+    }
 }
 
 nonisolated enum PDFCacheError: Error, LocalizedError {
@@ -65,14 +70,19 @@ actor PDFCache {
 
     private let fileManager: FileManager
     private let cacheDirectory: URL
+    /// Papers the user chose to keep offline. Unlike Caches, iOS never clears this folder.
+    private let offlineDirectory: URL
     private let maxFileSize: Int
     private let session: URLSession
     private var generation = 0
     private var downloadedVersions: [String: PDFDownloadReference]
+    private var offlineVersions: [String: PDFDownloadReference]
     private var validatedFiles: [URL: PDFFileStamp] = [:]
     private let maxTotalSize: Int64 = 500 * 1024 * 1024 // 500MB total cache limit
 
-    init(directory: URL? = nil, session: URLSession = .shared, maxFileSize: Int = 50 * 1024 * 1024) {
+    static let defaultMaxFileSize = 50 * 1024 * 1024
+
+    init(directory: URL? = nil, offlineDirectory: URL? = nil, session: URLSession = .shared, maxFileSize: Int = PDFCache.defaultMaxFileSize) {
         self.session = session
         self.maxFileSize = maxFileSize
         let fileManager = FileManager.default
@@ -82,6 +92,12 @@ actor PDFCache {
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? fileManager.temporaryDirectory
         self.cacheDirectory = directory ?? caches.appendingPathComponent("PDFCache", isDirectory: true)
+        self.offlineDirectory = offlineDirectory ?? directory?.appendingPathComponent("Offline", isDirectory: true)
+            ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("OfflinePapers", isDirectory: true)
+        let keptOffline = (try? Data(contentsOf: self.offlineDirectory.appendingPathComponent("offline.json")))
+            .flatMap { try? JSONDecoder().decode([String: PDFDownloadReference].self, from: $0) } ?? [:]
+        self.offlineVersions = keptOffline
         let indexURL = self.cacheDirectory.appendingPathComponent("downloads.json")
         if let data = try? Data(contentsOf: indexURL) {
             self.downloadedVersions = (try? JSONDecoder().decode([String: PDFDownloadReference].self, from: data))
@@ -91,6 +107,8 @@ actor PDFCache {
         } else {
             self.downloadedVersions = [:]
         }
+        // iOS may have cleared Caches, including its index.
+        self.downloadedVersions.merge(keptOffline) { cached, _ in cached }
 
         // Create cache directory if needed
         try? fileManager.createDirectory(at: self.cacheDirectory, withIntermediateDirectories: true)
@@ -98,8 +116,7 @@ actor PDFCache {
 
     // Check if a PDF is cached without loading it
     func isCached(url: URL) -> Bool {
-        let cacheFile = cacheFileURL(for: url)
-        return fileManager.fileExists(atPath: cacheFile.path)
+        fileManager.fileExists(atPath: storedFileURL(for: url).path)
     }
 
     /// The server's newest URL is independent from the last version downloaded
@@ -110,10 +127,8 @@ actor PDFCache {
         let key = identity.storageKey
         if let previous = downloadedVersions[key], isCached(url: previous.url) {
             if previous.url != url {
-                if onlyIfMissing { return false }
                 // A resumed gallery may still hold metadata from before the rebuild.
-                if let previousRevision = previous.revision,
-                   revision.map({ $0 <= previousRevision }) ?? true { return false }
+                if onlyIfMissing || previous.isAtLeastAsNew(as: revision) { return false }
             } else if let previousRevision = previous.revision,
                       revision.map({ $0 <= previousRevision }) ?? true {
                 return true
@@ -130,33 +145,148 @@ actor PDFCache {
         let key = identity.storageKey
         guard let reference = downloadedVersions[key] else { return nil }
         guard let data = getCachedPDF(for: reference.url) else {
-            downloadedVersions.removeValue(forKey: key)
+            // The newest download was cleared. An older copy may still be kept offline.
+            let kept = offlineVersions[key].flatMap { $0 != reference && isCached(url: $0.url) ? $0 : nil }
+            downloadedVersions[key] = kept
             persistDownloadedVersions()
-            return nil
+            return kept == nil ? nil : lastDownloadedPDF(for: identity)
         }
         return DownloadedPDF(url: reference.url, data: data, revision: reference.revision)
     }
 
     func hasDownloadedVersion(for identity: PDFDownloadIdentity) -> Bool {
         guard let reference = downloadedVersions[identity.storageKey] else { return false }
-        let file = cacheFileURL(for: reference.url)
+        let file = storedFileURL(for: reference.url)
         if let stamp = fileStamp(file), validatedFiles[file] == stamp { return true }
         return lastDownloadedPDF(for: identity) != nil
     }
 
-    func forgetDownload(for identity: PDFDownloadIdentity) {
-        downloadedVersions.removeValue(forKey: identity.storageKey)
+    /// Delete every file kept for a paper that no longer exists.
+    func removeDownloads(for identity: PDFDownloadIdentity, currentURL: URL?) {
+        let key = identity.storageKey
+        let kept = offlineVersions.removeValue(forKey: key)
+        if kept != nil { try? persistOfflineVersions() }
+        let downloaded = downloadedVersions.removeValue(forKey: key)
         persistDownloadedVersions()
+        for url in Set([kept?.url, downloaded?.url, currentURL].compactMap(\.self)) { discard(url) }
+    }
+
+    // MARK: - Keep Offline
+
+    func isKeptOffline(_ identity: PDFDownloadIdentity) -> Bool {
+        offlineVersions[identity.storageKey] != nil
+    }
+
+    /// Download the PDF if needed and move it to storage that iOS does not clear.
+    func keepOffline(_ identity: PDFDownloadIdentity, url: URL, revision: Date?) async throws {
+        try await storeOffline(identity, url: url, revision: revision, isAllowed: { true })
+    }
+
+    /// Replace a kept PDF after the paper was rebuilt. The older copy stays readable until then.
+    /// - Returns: whether a newer PDF was stored
+    func updateKeptOffline(_ identity: PDFDownloadIdentity, url: URL, revision: Date?) async throws -> Bool {
+        let key = identity.storageKey
+        guard let kept = offlineVersions[key] else { return false }
+        if isStoredOffline(kept.url), kept.url == url || kept.isAtLeastAsNew(as: revision) { return false }
+        // The user may remove the paper from offline storage while the download runs.
+        try await storeOffline(identity, url: url, revision: revision, isAllowed: { self.offlineVersions[key] != nil })
+        return true
+    }
+
+    private func storeOffline(
+        _ identity: PDFDownloadIdentity, url: URL, revision: Date?, isAllowed: () -> Bool
+    ) async throws {
+        let requestGeneration = generation
+        // The library can lag behind the reader. Keep the newest version known here.
+        let known = downloadedVersions[identity.storageKey].flatMap { isCached(url: $0.url) ? $0 : nil }
+        if known.map({ $0.url == url || !$0.isAtLeastAsNew(as: revision) }) ?? true {
+            _ = try await fetchPDF(from: url)
+            try Task.checkCancellation()
+            guard requestGeneration == generation, isAllowed() else { throw CancellationError() }
+            rememberDownload(for: identity, url: url, revision: revision)
+        }
+        guard let latest = lastDownloadedPDF(for: identity) else { throw PDFCacheError.invalidPDF }
+        try fileManager.createDirectory(at: offlineDirectory, withIntermediateDirectories: true)
+        offlineDirectory.excludeFromBackup()
+        let file = offlineFileURL(for: latest.url)
+        if !isStoredOffline(latest.url) { try latest.data.write(to: file, options: .atomic) }
+        validatedFiles[file] = fileStamp(file)
+        let previous = offlineVersions.updateValue(
+            PDFDownloadReference(url: latest.url, revision: latest.revision), forKey: identity.storageKey
+        )
+        do {
+            try persistOfflineVersions()
+        } catch {
+            // The index still names the previous PDF, so keep that one.
+            offlineVersions[identity.storageKey] = previous
+            releaseOfflineFile(for: latest.url)
+            throw error
+        }
+        // One copy is enough.
+        try? fileManager.removeItem(at: cacheFileURL(for: latest.url))
+        if let previous, previous.url != latest.url { discard(previous.url) }
+    }
+
+    /// The PDF stays available as an ordinary download until iOS needs the space.
+    func stopKeepingOffline(_ identity: PDFDownloadIdentity) {
+        guard let kept = offlineVersions.removeValue(forKey: identity.storageKey) else { return }
+        try? persistOfflineVersions()
+        releaseOfflineFile(for: kept.url)
+        evictIfNeeded(protecting: cacheFileURL(for: kept.url))
+    }
+
+    /// A paper no longer uses this PDF. Another one may still need it.
+    private func discard(_ url: URL) {
+        if isReferenced(url) { releaseOfflineFile(for: url) } else { removeStoredFiles(for: url) }
+    }
+
+    /// Move a PDF that is no longer kept offline back to the cache, or delete it if nothing uses it.
+    private func releaseOfflineFile(for url: URL) {
+        guard !offlineVersions.values.contains(where: { $0.url == url }) else { return }
+        let file = offlineFileURL(for: url)
+        let cacheFile = cacheFileURL(for: url)
+        if isReferenced(url), !fileManager.fileExists(atPath: cacheFile.path) {
+            createCacheDirectory()
+            do { try fileManager.moveItem(at: file, to: cacheFile) } catch { return }
+        }
+        try? fileManager.removeItem(at: file)
+        validatedFiles.removeValue(forKey: file)
+    }
+
+    /// iOS may delete the whole folder while the app is suspended.
+    private func createCacheDirectory() {
+        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+    }
+
+    private func isReferenced(_ url: URL) -> Bool {
+        offlineVersions.values.contains { $0.url == url } || downloadedVersions.values.contains { $0.url == url }
+    }
+
+    private func isStoredOffline(_ url: URL) -> Bool {
+        fileManager.fileExists(atPath: offlineFileURL(for: url).path)
+    }
+
+    private func removeStoredFiles(for url: URL) {
+        for file in [cacheFileURL(for: url), offlineFileURL(for: url)] {
+            try? fileManager.removeItem(at: file)
+            validatedFiles.removeValue(forKey: file)
+        }
+    }
+
+    private func persistOfflineVersions() throws {
+        let data = try JSONEncoder().encode(offlineVersions)
+        try data.write(to: offlineDirectory.appendingPathComponent("offline.json"), options: .atomic)
     }
 
     private func persistDownloadedVersions() {
         guard let data = try? JSONEncoder().encode(downloadedVersions) else { return }
+        createCacheDirectory()
         try? data.write(to: cacheDirectory.appendingPathComponent("downloads.json"), options: .atomic)
     }
 
     // Get cached PDF data if available
     func getCachedPDF(for url: URL) -> Data? {
-        let cacheFile = cacheFileURL(for: url)
+        let cacheFile = storedFileURL(for: url)
         guard fileManager.fileExists(atPath: cacheFile.path) else {
             return nil
         }
@@ -182,6 +312,7 @@ actor PDFCache {
         guard data.count <= maxFileSize else { throw PDFCacheError.fileTooLarge(size: data.count) }
         guard isValidPDF(data) else { throw PDFCacheError.invalidPDF }
         let cacheFile = cacheFileURL(for: url)
+        createCacheDirectory()
         // A failed write must not remove the older readable version first.
         try data.write(to: cacheFile, options: .atomic)
         validatedFiles[cacheFile] = fileStamp(cacheFile)
@@ -189,9 +320,8 @@ actor PDFCache {
     }
 
     // Fetch PDF, using cache if available
-    func fetchPDF(from url: URL, forceReload: Bool = false) async throws -> Data {
+    func fetchPDF(from url: URL) async throws -> Data {
         let requestGeneration = generation
-        if forceReload { invalidate(url: url) }
         try Task.checkCancellation()
         // Check cache first
         if let cached = getCachedPDF(for: url) {
@@ -259,25 +389,24 @@ actor PDFCache {
         return document.pageCount > 0
     }
 
-    func invalidate(url: URL) {
-        try? fileManager.removeItem(at: cacheFileURL(for: url))
-        validatedFiles.removeValue(forKey: cacheFileURL(for: url))
-        downloadedVersions = downloadedVersions.filter { $0.value.url != url }
-        persistDownloadedVersions()
-    }
-
-    // Clear all cached PDFs and prevent in-flight downloads from restoring them.
+    // Clear all stored PDFs, including those kept offline, and prevent in-flight downloads from restoring them.
     func clearCache() {
         generation += 1
         downloadedVersions.removeAll()
+        offlineVersions.removeAll()
         validatedFiles.removeAll()
+        try? fileManager.removeItem(at: offlineDirectory)
         try? fileManager.removeItem(at: cacheDirectory)
-        try? fileManager.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
+        createCacheDirectory()
     }
 
-    // Get cache size in bytes
+    /// Size in bytes of all stored PDFs, including those kept offline
     func cacheSize() -> Int64 {
-        guard let files = try? fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: [.fileSizeKey]) else {
+        size(of: cacheDirectory) + size(of: offlineDirectory)
+    }
+
+    private func size(of directory: URL) -> Int64 {
+        guard let files = try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.fileSizeKey]) else {
             return 0
         }
 
@@ -287,12 +416,21 @@ actor PDFCache {
         }
     }
 
+    /// Where the PDF can be read: the copy kept offline, if there is one, or the cache.
+    private func storedFileURL(for url: URL) -> URL {
+        isStoredOffline(url) ? offlineFileURL(for: url) : cacheFileURL(for: url)
+    }
+
     private func cacheFileURL(for url: URL) -> URL {
-        let hash = SHA256
-            .hash(data: Data(url.absoluteString.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        return cacheDirectory.appendingPathComponent("\(hash).pdf")
+        cacheDirectory.appendingPathComponent(filename(for: url))
+    }
+
+    private func offlineFileURL(for url: URL) -> URL {
+        offlineDirectory.appendingPathComponent(filename(for: url))
+    }
+
+    private func filename(for url: URL) -> String {
+        SHA256.hash(data: Data(url.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined() + ".pdf"
     }
 
     private struct PDFFileStamp: Equatable {
@@ -308,9 +446,9 @@ actor PDFCache {
 
     // MARK: - LRU Eviction
 
-    /// Evict oldest files until cache is under the size limit
+    /// Evict oldest files until cache is under the size limit. Papers kept offline do not count.
     private func evictIfNeeded(protecting savedFile: URL) {
-        let currentSize = cacheSize()
+        let currentSize = size(of: cacheDirectory)
         let targetSize = maxTotalSize
 
         guard currentSize > targetSize else { return }

@@ -24,10 +24,14 @@ actor LibraryStore {
         return papers
     }
 
-    func save(_ papers: [Paper], accountID: String) throws {
-        guard activeAccount == accountID, !Task.isCancelled else { return }
+    /// - Returns: false when the list belongs to an account that is no longer active.
+    @discardableResult
+    func save(_ papers: [Paper], accountID: String) throws -> Bool {
+        guard activeAccount == accountID, !Task.isCancelled else { return false }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        directory.excludeFromBackup()
         try JSONEncoder().encode(papers).write(to: fileURL(accountID: accountID), options: .atomic)
+        return true
     }
 
     func clear(accountID: String?) {
@@ -40,5 +44,15 @@ actor LibraryStore {
     private func fileURL(accountID: String) -> URL {
         let key = SHA256.hash(data: Data(accountID.utf8)).map { String(format: "%02x", $0) }.joined()
         return directory.appendingPathComponent(key).appendingPathExtension("json")
+    }
+}
+
+nonisolated extension URL {
+    /// Downloaded account content can always be fetched again, so it stays out of device backups.
+    func excludeFromBackup() {
+        var url = self
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
     }
 }

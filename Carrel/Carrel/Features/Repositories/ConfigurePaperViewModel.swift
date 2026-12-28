@@ -74,9 +74,7 @@ final class ConfigurePaperViewModel {
             return paperID
         } catch {
             guard isActive, shouldContinue(), !Task.isCancelled, generation == requestGeneration else { return nil }
-            self.error = error.localizedDescription.localizedCaseInsensitiveContains("already exists")
-                ? "This file is already in your library. Open it from Papers instead."
-                : "Couldn’t add this paper. Your entries are kept so you can try again. \(error.localizedDescription)"
+            self.error = "Couldn’t add this paper. Your entries are kept so you can try again. \(error.userMessage)"
             return nil
         }
     }

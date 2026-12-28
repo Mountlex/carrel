@@ -5,6 +5,9 @@ struct RepositoryListView: View {
     @State private var repositoryToDelete: Repository?
     @State private var selectedRepository: Repository?
     @State private var repositoryForSettings: Repository?
+    /// A repository that was just added and opens as soon as the list contains it
+    @State private var addedRepositoryID: String?
+    @Environment(AppNavigationCoordinator.self) private var appNavigation
     @State private var retryRequest = 0
     @State private var preferencesReloadRequest = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -26,6 +29,17 @@ struct RepositoryListView: View {
                 .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.medium, .large])
                 .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: Binding(
+                get: { appNavigation.isAddingRepository }, set: { appNavigation.isAddingRepository = $0 }
+            )) {
+                let isListKnown = viewModel.subscriptionState == .live || !viewModel.repositories.isEmpty
+                AddRepositorySheet(existing: isListKnown ? viewModel.repositories : nil) { repositoryID in
+                    appNavigation.isAddingRepository = false
+                    addedRepositoryID = repositoryID
+                    openAddedRepository()
+                }
+            }
+            .onChange(of: viewModel.repositories) { _, _ in openAddedRepository() }
             .task(id: preferencesReloadRequest) {
                 await viewModel.loadPreferences()
             }
@@ -36,15 +50,14 @@ struct RepositoryListView: View {
                 if state == .live && !viewModel.hasLoadedPreferences { preferencesReloadRequest += 1 }
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !viewModel.repositories.isEmpty && viewModel.subscriptionState.needsRecovery {
+                if !viewModel.repositories.isEmpty
+                    && (viewModel.subscriptionState.needsRecovery || !NetworkMonitor.shared.isConnected) {
                     ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true, retry: retry)
                 }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Link(destination: AuthManager.siteURL.appendingPathComponent("repositories")) {
-                        Label("Add Repository", systemImage: "plus")
-                    }
+                    Button("Add Repository", systemImage: "plus") { appNavigation.addRepository() }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -181,12 +194,18 @@ struct RepositoryListView: View {
         ContentUnavailableView {
             Label("No Repositories", systemImage: "folder")
         } description: {
-            Text("Connect GitHub, GitLab, or Overleaf to start tracking papers.")
+            Text("Add a GitHub, GitLab, or Overleaf project to start tracking papers.")
         } actions: {
-            Link("Add Repository", destination: AuthManager.siteURL.appendingPathComponent("repositories"))
+            Button("Add Repository") { appNavigation.addRepository() }
                 .buttonStyle(.borderedProminent)
                 .foregroundStyle(GlassTheme.onAccent)
         }
+    }
+
+    private func openAddedRepository() {
+        guard let repository = viewModel.repositories.first(where: { $0.id == addedRepositoryID }) else { return }
+        addedRepositoryID = nil
+        selectedRepository = repository
     }
 
     private func retry() {
@@ -199,6 +218,7 @@ struct RepositoryListView: View {
     NavigationStack {
         RepositoryListView()
     }
+    .environment(AppNavigationCoordinator.shared)
 }
 
 private struct RepositorySettingsView: View {
@@ -232,6 +252,16 @@ private struct RepositorySettingsView: View {
                 GlassBackdrop()
                 ScrollView {
                     VStack(spacing: 20) {
+                        if repository.syncStatus == .error {
+                            GlassSection(title: "Last Check Failed") {
+                                Label(
+                                    repository.lastSyncError ?? "The repository could not be checked. Try again later.",
+                                    systemImage: "exclamationmark.triangle"
+                                )
+                                .font(.subheadline)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
 
                         GlassSection(title: "Background Refresh") {
                             VStack(alignment: .leading, spacing: 12) {
@@ -253,7 +283,7 @@ private struct RepositorySettingsView: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
 
-                                Text("Checks this repository for updates every 5 minutes while background refresh is allowed.")
+                                Text("Checks this repository for updates about every 15 minutes while background refresh is allowed.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
 

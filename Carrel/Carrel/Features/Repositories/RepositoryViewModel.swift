@@ -60,8 +60,6 @@ final class RepositoryViewModel: SubscribableViewModel {
                 .eraseToAnyPublisher()
         }
         return ConvexService.shared.subscribeToRepositories(userId: userId)
-            .mapError { $0 as Error }
-            .eraseToAnyPublisher()
     }
 
     func handleSubscriptionData(_ data: [Repository]) {
@@ -95,19 +93,9 @@ final class RepositoryViewModel: SubscribableViewModel {
         defer { isCheckingAll = false }
 
         do {
-            let result = try await ConvexService.shared.checkAllRepositories()
-
-            if result.failed > 0 {
-                toastMessage = ToastMessage(text: "\(result.failed) repos failed", type: .error)
-            } else if result.checked == 0 {
-                toastMessage = ToastMessage(text: "All repos recently checked", type: .info)
-            } else if result.updated > 0 {
-                toastMessage = ToastMessage(text: "\(result.updated) repos updated", type: .success)
-            } else {
-                toastMessage = ToastMessage(text: "All repos up to date", type: .info)
-            }
+            toastMessage = try await ConvexService.shared.checkAllRepositories().toast
         } catch {
-            toastMessage = ToastMessage(text: "Failed to check repos", type: .error)
+            toastMessage = ToastMessage(text: error.serverMessage ?? "Couldn’t check repositories", type: .error)
         }
     }
 
@@ -131,10 +119,7 @@ final class RepositoryViewModel: SubscribableViewModel {
                 toastMessage = ToastMessage(text: "Already up to date", type: .info)
             }
         } catch {
-            let message = error.localizedDescription.contains("Rate limit")
-                ? "Rate limited, try later"
-                : "Couldn’t check for updates"
-            toastMessage = ToastMessage(text: message, type: .error)
+            toastMessage = ToastMessage(text: error.serverMessage ?? "Couldn’t check for updates", type: .error)
         }
     }
 
@@ -145,8 +130,7 @@ final class RepositoryViewModel: SubscribableViewModel {
             // With subscriptions, the repository list will update automatically
             toastMessage = ToastMessage(text: "Repository deleted", type: .success)
         } catch {
-            self.error = error.localizedDescription
-            toastMessage = ToastMessage(text: "Failed to delete", type: .error)
+            self.error = "Couldn’t delete this repository. \(error.userMessage)"
         }
     }
 
@@ -191,9 +175,5 @@ final class RepositoryViewModel: SubscribableViewModel {
 
     func clearError() {
         error = nil
-    }
-
-    func clearToast() {
-        toastMessage = nil
     }
 }

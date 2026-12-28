@@ -13,15 +13,20 @@ final class GalleryViewModel: SubscribableViewModel {
     var isLoading: Bool { subscriptionState == .loading }
     var error: String?
     private let buildCoordinator: PaperBuildCoordinator
+    private let hasValidSession: @MainActor () async throws -> Bool
+    /// Called when the server no longer accepts this session.
+    var onSessionEnded: @MainActor () async -> Void = {}
 
-    init(buildCoordinator: PaperBuildCoordinator = .shared) {
+    init(
+        buildCoordinator: PaperBuildCoordinator = .shared,
+        hasValidSession: @escaping @MainActor () async throws -> Bool = { try await ConvexService.shared.hasValidSession() }
+    ) {
         self.buildCoordinator = buildCoordinator
+        self.hasValidSession = hasValidSession
         #if DEBUG
         print("GalleryViewModel: init called")
         #endif
     }
-
-
 
     /// Whether a "Check All Repositories" sync is in progress
     private(set) var isSyncing = false
@@ -37,6 +42,12 @@ final class GalleryViewModel: SubscribableViewModel {
     private(set) var deletingPaperIds: Set<String> = []
     private(set) var cachedPaperIDs: Set<String> = []
     private(set) var previousVersionPaperIDs: Set<String> = []
+    private(set) var keptOfflinePaperIDs: Set<String> = []
+    /// Papers being downloaded because the user just chose to keep them offline
+    private(set) var savingOfflinePaperIDs: Set<String> = []
+    private var offlineUpdateTask: Task<Void, Never>?
+    private var needsOfflineUpdate = false
+    private var emptyLibraryCheck: Task<Void, Never>?
     private var cacheRefreshTask: Task<Void, Never>?
     private var cacheRefreshGeneration = 0
     private var accountID: String?
@@ -45,9 +56,13 @@ final class GalleryViewModel: SubscribableViewModel {
         if accountID != userID {
             cacheRefreshGeneration += 1
             cacheRefreshTask?.cancel()
+            emptyLibraryCheck?.cancel()
+            offlineUpdateTask?.cancel()
+            offlineUpdateTask = nil
             papers = []
             cachedPaperIDs = []
             previousVersionPaperIDs = []
+            keptOfflinePaperIDs = []
             accountID = userID
         }
         guard let userID else { return }
@@ -86,17 +101,36 @@ final class GalleryViewModel: SubscribableViewModel {
         print("GalleryViewModel: ConvexService isAuthenticated = \(ConvexService.shared.isAuthenticated)")
         #endif
         return ConvexService.shared.subscribeToPapers()
-            .mapError { $0 as Error }
-            .eraseToAnyPublisher()
     }
 
     func handleSubscriptionData(_ data: [Paper]) {
         #if DEBUG
         print("GalleryViewModel: Received \(data.count) papers")
         #endif
+        emptyLibraryCheck?.cancel()
+        guard data.isEmpty, !papers.isEmpty else {
+            showLibrary(data)
+            return
+        }
+        // An ended session also produces an empty list. Never replace saved papers
+        // until the server confirms that the account really has none left.
+        emptyLibraryCheck = Task {
+            await whenSessionIsKnown(check: hasValidSession) { isValid in
+                if isValid { showLibrary([]) } else { await onSessionEnded() }
+            }
+        }
+    }
+
+    /// The gallery is no longer on screen. The check starts again with the next subscription.
+    func stopChecking() {
+        emptyLibraryCheck?.cancel()
+    }
+
+    private func showLibrary(_ data: [Paper]) {
         papers = data
         persistLibrary()
         refreshCachedPaperIDs(for: data)
+        updateKeptOfflinePapers()
     }
 
     // MARK: - Check All Repositories
@@ -109,19 +143,9 @@ final class GalleryViewModel: SubscribableViewModel {
         defer { isSyncing = false }
 
         do {
-            let result = try await ConvexService.shared.checkAllRepositories()
-
-            if result.failed > 0 {
-                toastMessage = ToastMessage(text: "\(result.failed) repos failed", type: .error)
-            } else if result.checked == 0 {
-                toastMessage = ToastMessage(text: "All repos recently checked", type: .info)
-            } else if result.updated > 0 {
-                toastMessage = ToastMessage(text: "\(result.updated) repos updated", type: .success)
-            } else {
-                toastMessage = ToastMessage(text: "All repos up to date", type: .info)
-            }
+            toastMessage = try await ConvexService.shared.checkAllRepositories().toast
         } catch {
-            toastMessage = ToastMessage(text: "Failed to check repos", type: .error)
+            toastMessage = ToastMessage(text: error.serverMessage ?? "Couldn’t check repositories", type: .error)
         }
     }
 
@@ -130,7 +154,7 @@ final class GalleryViewModel: SubscribableViewModel {
     /// Refresh all papers that need sync (equivalent to web app's "Refresh All")
     func refreshAllPapers(shouldContinue: @MainActor () -> Bool = { true }) async {
         guard !isRefreshingAll, !Task.isCancelled, shouldContinue() else { return }
-        let outdated = papers.filter { $0.isUpToDate == false }
+        let outdated = papers.filter { $0.isUpToDate == false && $0.canBuild }
 
         guard !outdated.isEmpty else {
             toastMessage = ToastMessage(text: "All papers up to date", type: .info)
@@ -156,7 +180,7 @@ final class GalleryViewModel: SubscribableViewModel {
                 summary.record(outcome)
             } catch {
                 guard !Task.isCancelled, !(error is CancellationError) else { return }
-                summary.record(.failed(message: error.localizedDescription))
+                summary.record(.failed(message: error.userMessage))
             }
             guard !Task.isCancelled, shouldContinue() else { return }
             refreshProgress = (index + 1, outdated.count)
@@ -186,7 +210,7 @@ final class GalleryViewModel: SubscribableViewModel {
             }
         } catch {
             guard !Task.isCancelled, !(error is CancellationError) else { return }
-            self.error = error.localizedDescription
+            self.error = error.userMessage
         }
     }
 
@@ -203,15 +227,18 @@ final class GalleryViewModel: SubscribableViewModel {
             try await ConvexService.shared.deletePaper(id: paper.id)
             papers.removeAll { $0.id == paper.id }
             if let accountID {
-                await PDFCache.shared.forgetDownload(for: PDFDownloadIdentity(accountID: accountID, paperID: paper.id))
+                await PDFCache.shared.removeDownloads(
+                    for: PDFDownloadIdentity(accountID: accountID, paperID: paper.id),
+                    currentURL: paper.pdfUrl.flatMap { URL(string: $0) }
+                )
             }
             persistLibrary()
             cachedPaperIDs.remove(paper.id)
             previousVersionPaperIDs.remove(paper.id)
+            keptOfflinePaperIDs.remove(paper.id)
             toastMessage = ToastMessage(text: "Paper deleted", type: .success)
         } catch {
-            self.error = error.localizedDescription
-            toastMessage = ToastMessage(text: "Failed to delete paper", type: .error)
+            self.error = "Couldn’t delete this paper. \(error.userMessage)"
         }
     }
 
@@ -223,6 +250,43 @@ final class GalleryViewModel: SubscribableViewModel {
         previousVersionPaperIDs.contains(paperID)
     }
 
+    // MARK: - Keep Offline
+
+    func setKeptOffline(_ paper: Paper, _ keep: Bool) async {
+        guard let accountID, !savingOfflinePaperIDs.contains(paper.id) else { return }
+        let identity = PDFDownloadIdentity(accountID: accountID, paperID: paper.id)
+        savingOfflinePaperIDs.insert(paper.id)
+        defer { savingOfflinePaperIDs.remove(paper.id) }
+        toastMessage = await PaperOfflineStorage.setKept(keep, paper: paper, identity: identity)
+        guard self.accountID == accountID else { return }
+        refreshCacheState()
+    }
+
+    /// Papers kept offline follow new builds, except in Low Data Mode.
+    private func updateKeptOfflinePapers() {
+        guard let accountID, NetworkMonitor.shared.isConnected, !NetworkMonitor.shared.isConstrained else { return }
+        // Build progress changes the library often. Let a running download finish, then look again.
+        needsOfflineUpdate = true
+        guard offlineUpdateTask == nil else { return }
+        offlineUpdateTask = Task {
+            while needsOfflineUpdate, !Task.isCancelled, self.accountID == accountID {
+                needsOfflineUpdate = false
+                var hasNewPDF = false
+                for paper in papers {
+                    guard !Task.isCancelled else { return }
+                    guard let url = paper.pdfUrl.flatMap({ URL(string: $0) }) else { continue }
+                    let identity = PDFDownloadIdentity(accountID: accountID, paperID: paper.id)
+                    // A failed update keeps the previous PDF and is retried with the next library change.
+                    if (try? await PDFCache.shared.updateKeptOffline(identity, url: url, revision: paper.updatedAt)) == true {
+                        hasNewPDF = true
+                    }
+                }
+                if hasNewPDF, !Task.isCancelled { refreshCacheState() }
+            }
+            if self.accountID == accountID { offlineUpdateTask = nil }
+        }
+    }
+
     private func refreshCachedPaperIDs(for papers: [Paper]) {
         cacheRefreshGeneration += 1
         let generation = cacheRefreshGeneration
@@ -232,9 +296,14 @@ final class GalleryViewModel: SubscribableViewModel {
         cacheRefreshTask = Task { [weak self] in
             var nextCachedIDs = Set<String>()
             var previousVersionIDs = Set<String>()
+            var keptOfflineIDs = Set<String>()
 
             for paper in papers {
                 guard !Task.isCancelled else { return }
+                if let downloadAccountID,
+                   await PDFCache.shared.isKeptOffline(PDFDownloadIdentity(accountID: downloadAccountID, paperID: paper.id)) {
+                    keptOfflineIDs.insert(paper.id)
+                }
                 guard let pdfUrlString = paper.pdfUrl, let pdfUrl = URL(string: pdfUrlString) else { continue }
                 if await PDFCache.shared.isCached(url: pdfUrl) {
                     nextCachedIDs.insert(paper.id)
@@ -249,14 +318,11 @@ final class GalleryViewModel: SubscribableViewModel {
             guard generation == self.cacheRefreshGeneration else { return }
             self.cachedPaperIDs = nextCachedIDs
             self.previousVersionPaperIDs = previousVersionIDs
+            self.keptOfflinePaperIDs = keptOfflineIDs
         }
     }
 
     func clearError() {
         error = nil
-    }
-
-    func clearToast() {
-        toastMessage = nil
     }
 }
