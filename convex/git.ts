@@ -13,6 +13,7 @@ import {
   type CommitInfo,
   GitLabProvider,
 } from "./lib/providers";
+import { gitBlobHash } from "./lib/providers/gitHelpers";
 import { isGitLabApiError } from "./lib/providers/types";
 import { summarizeRepositoryError } from "./lib/syncErrors";
 
@@ -607,10 +608,11 @@ export const fetchAndStoreFileInternal = internalAction({
     gitUrl: v.string(),
     filePath: v.string(),
     branch: v.string(),
+    commitHash: v.optional(v.string()),
     userId: v.optional(v.id("users")),
     contentType: v.optional(v.string()),
   },
-  handler: async (ctx, args): Promise<{ storageId: Id<"_storage">; size: number }> => {
+  handler: async (ctx, args): Promise<{ storageId: Id<"_storage">; size: number; blobHash?: string }> => {
     const contentType = args.contentType ?? "application/octet-stream";
 
     // Get all self-hosted GitLab instances to check if URL matches any
@@ -626,16 +628,22 @@ export const fetchAndStoreFileInternal = internalAction({
       args.userId
     );
 
-    const arrayBuffer = await provider.fetchFileContent(owner, repo, args.branch, args.filePath);
+    // The branch can move at any time, so read the commit that the caller labels the
+    // file with. The Overleaf service only reads branches.
+    const revision = provider.providerName === "overleaf" ? args.branch : args.commitHash ?? args.branch;
+    const arrayBuffer = await provider.fetchFileContent(owner, repo, revision, args.filePath);
 
     // Store directly to Convex storage
     const blob = new Blob([arrayBuffer], { type: contentType });
     const storageId = await ctx.storage.store(blob);
 
-    return {
-      storageId,
-      size: arrayBuffer.byteLength,
-    };
+    // Hashing the stored bytes, not asking for the hash again: it cannot belong to a newer file.
+    const blobHash = await gitBlobHash(arrayBuffer).catch((error: unknown) => {
+      console.log(`Could not hash ${args.filePath}: ${error}`);
+      return undefined;
+    });
+
+    return { storageId, size: arrayBuffer.byteLength, blobHash };
   },
 });
 

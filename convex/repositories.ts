@@ -1,5 +1,6 @@
 import { ConvexError, v } from "convex/values";
 import { mutation, query, internalQuery, internalMutation } from "./_generated/server";
+import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { auth } from "./auth";
 import { validateFilePath, validateRepositoryNameOrThrow } from "./lib/validation";
@@ -217,6 +218,7 @@ export const update = mutation({
     backgroundRefreshMode: v.optional(
       v.union(v.literal("default"), v.literal("on"), v.literal("off"))
     ),
+    autoBuildEnabled: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     // Authorization check: verify the caller owns this repository
@@ -248,6 +250,11 @@ export const update = mutation({
     }
 
     await ctx.db.patch(id, filteredUpdates);
+
+    // Changes found meanwhile were not announced, because their PDFs were about to be built.
+    if (repository.autoBuildEnabled && args.autoBuildEnabled === false) {
+      await ctx.scheduler.runAfter(0, internal.automaticBuilds.buildNext, { repositoryId: id });
+    }
   },
 });
 

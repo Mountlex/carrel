@@ -257,6 +257,18 @@ export async function safeJsonParse<T>(
 }
 
 /**
+ * The hash Git gives a file with this content, as providers report it.
+ */
+export async function gitBlobHash(content: ArrayBuffer): Promise<string> {
+  const header = new TextEncoder().encode(`blob ${content.byteLength}\0`);
+  const blob = new Uint8Array(header.length + content.byteLength);
+  blob.set(header);
+  blob.set(new Uint8Array(content), header.length);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-1", blob));
+  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
  * Type for parsed repo URL (re-exported for convenience).
  */
 export type { ParsedRepoUrl, SelfHostedGitLabInstance } from "../gitProviders";

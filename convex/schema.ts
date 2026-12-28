@@ -78,6 +78,8 @@ export default defineSchema({
     ),
     lastSyncError: v.optional(v.string()), // Why the last check failed, safe to show to the user
     backgroundRefreshEnabled: v.optional(v.union(v.boolean(), v.null())),
+    // Build outdated papers after a check instead of waiting for the user
+    autoBuildEnabled: v.optional(v.boolean()),
     // Legacy storage only; see migrations:removeCompilationCacheSettings.
     latexCacheMode: v.optional(v.union(
       v.literal("off"),
@@ -174,6 +176,7 @@ export default defineSchema({
     builtFromCommitHash: v.optional(v.string()),
     builtFromCommitTime: v.optional(v.number()),
     builtFromCommitAuthor: v.optional(v.string()),
+    builtFromCommitMessage: v.optional(v.string()),
 
     // Whether this paper needs recompilation (computed during quick sync)
     needsSync: v.optional(v.boolean()),
@@ -186,6 +189,21 @@ export default defineSchema({
     buildStatus: v.optional(v.union(v.literal("idle"), v.literal("building"), v.literal("error"))),
     buildLockAcquiredAt: v.optional(v.number()),
     currentBuildAttemptId: v.optional(v.string()),
+
+    // Automatic builds for one change of this paper; a newer commit starts over
+    autoBuild: v.optional(v.object({
+      commitHash: v.string(),
+      attempts: v.number(),
+      attemptedAt: v.number(),
+      attemptId: v.optional(v.string()),
+    })),
+    // The change that the last "changes available" notification was about
+    announcedCommitHash: v.optional(v.string()),
+    // Last automatic build result sent as a notification
+    autoBuildNotice: v.optional(v.object({
+      status: v.union(v.literal("success"), v.literal("failure")),
+      sentAt: v.number(),
+    })),
 
     // Sharing
     isPublic: v.boolean(),
@@ -320,7 +338,8 @@ export default defineSchema({
       v.literal("refresh_repository"),
       v.literal("build_paper"),
       v.literal("refresh_all_repositories"),
-      v.literal("background_refresh")
+      v.literal("background_refresh"),
+      v.literal("automatic_build")
     ),
     attempts: v.number(),
     windowStart: v.number(),
@@ -335,7 +354,8 @@ export default defineSchema({
       v.literal("refresh_repository"),
       v.literal("build_paper"),
       v.literal("refresh_all_repositories"),
-      v.literal("background_refresh")
+      v.literal("background_refresh"),
+      v.literal("automatic_build")
     ),
     attemptedAt: v.number(),
   })
@@ -347,7 +367,8 @@ export default defineSchema({
       v.literal("refresh_repository"),
       v.literal("build_paper"),
       v.literal("refresh_all_repositories"),
-      v.literal("background_refresh")
+      v.literal("background_refresh"),
+      v.literal("automatic_build")
     ),
     lockedUntil: v.number(),
   })

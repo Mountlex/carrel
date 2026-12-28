@@ -5,6 +5,7 @@ import type { Id } from "./_generated/dataModel";
 import type { ActionCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { buildCompletionMessage } from "./lib/buildDiagnostics";
+import { updateNoticeSettings } from "./lib/updateNotices";
 
 const DEFAULT_PREFERENCES = {
   enabled: false,
@@ -268,6 +269,8 @@ export const notifyBuildCompleted = internalAction({
     status: v.union(v.literal("success"), v.literal("failure")),
     error: v.optional(v.string()),
     attemptId: v.optional(v.string()),
+    // Started by Carrel after a repository check, not by the user
+    automatic: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<{ delivered: number; reason?: string }> => {
     const info = await ctx.runQuery(internal.notifications.getPaperNotificationInfoInternal, {
@@ -275,7 +278,17 @@ export const notifyBuildCompleted = internalAction({
     });
     if (!info?.userId) return { delivered: 0 };
 
-    if (args.status === "failure" && args.attemptId) {
+    if (args.automatic) {
+      const notice = args.attemptId && await ctx.runMutation(internal.automaticBuilds.claimNotice, {
+        paperId: args.paperId,
+        attemptId: args.attemptId,
+        status: args.status,
+      });
+      if (!notice) return { delivered: 0 };
+      if (notice === "changes") {
+        return ctx.runAction(internal.notifications.notifyPaperUpdated, { paperId: args.paperId });
+      }
+    } else if (args.status === "failure" && args.attemptId) {
       const paper = await ctx.runQuery(internal.notifications.getPaperForStatusInternal, {
         paperId: args.paperId,
       });
@@ -290,8 +303,10 @@ export const notifyBuildCompleted = internalAction({
 
     const preferences = await getPreferencesForUser(ctx, info.userId);
     if (!preferences.enabled) return { delivered: 0 };
-    if (args.status === "success" && !preferences.buildSuccess) return { delivered: 0 };
-    if (args.status === "failure" && !preferences.buildFailure) return { delivered: 0 };
+    if (!args.automatic) {
+      if (args.status === "success" && !preferences.buildSuccess) return { delivered: 0 };
+      if (args.status === "failure" && !preferences.buildFailure) return { delivered: 0 };
+    }
 
     return sendPushToUser(ctx, info.userId, {
       pushType: "alert",
@@ -300,6 +315,7 @@ export const notifyBuildCompleted = internalAction({
         paperId: args.paperId,
         paperTitle: info.title || "Paper",
         error: args.error,
+        automatic: args.automatic,
       }),
       collapseId: `build-${args.paperId}`,
       includeBackground: preferences.backgroundSync,
@@ -318,15 +334,15 @@ export const notifyPaperUpdated = internalAction({
     if (!info?.userId) return { delivered: 0 };
 
     const preferences = await getPreferencesForUser(ctx, info.userId);
-    if (!preferences.enabled || !preferences.paperUpdated || !preferences.backgroundSync) {
+    if (!updateNoticeSettings(preferences).enabled) {
       return { delivered: 0 };
     }
 
     const paperTitle = info.title || "Paper";
     return sendPushToUser(ctx, info.userId, {
       pushType: "alert",
-      title: "Paper updated",
-      body: `${paperTitle} has new changes.`,
+      title: "Changes available",
+      body: `${paperTitle} has new changes. Open it to update the PDF.`,
       data: {
         event: "paper_updated",
         paperId: args.paperId,

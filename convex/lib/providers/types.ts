@@ -2,20 +2,20 @@
  * Shared types for Git provider abstraction layer.
  */
 
+import { ConvexError } from "convex/values";
+
+type FileNotFoundData = { code: "FILE_NOT_FOUND"; filePath: string; provider: string };
+
 /**
  * Error thrown when a file is not found in the repository.
- * This indicates the file was deleted or renamed.
+ * This indicates the file was deleted or renamed. Only the data of a ConvexError
+ * reaches the caller of another action; its class and other fields are lost.
  */
-export class FileNotFoundError extends Error {
+export class FileNotFoundError extends ConvexError<FileNotFoundData> {
   constructor(filePath: string, provider: string) {
-    super(`File not found in repository: ${filePath}`);
-    this.name = "FileNotFoundError";
-    this.filePath = filePath;
-    this.provider = provider;
+    super({ code: "FILE_NOT_FOUND", filePath, provider });
+    this.message = `File not found in repository: ${filePath}`;
   }
-
-  readonly filePath: string;
-  readonly provider: string;
 }
 
 /**
@@ -48,10 +48,12 @@ export function isGitLabApiError(error: unknown): error is GitLabApiError {
 }
 
 /**
- * Check if an error is a FileNotFoundError.
+ * Check if an error is a FileNotFoundError, also one thrown by another action.
  */
-export function isFileNotFoundError(error: unknown): error is FileNotFoundError {
-  return error instanceof Error && error.name === "FileNotFoundError";
+export function isFileNotFoundError(error: unknown): error is ConvexError<FileNotFoundData> {
+  if (!(error instanceof ConvexError)) return false;
+  const data: unknown = error.data;
+  return typeof data === "object" && data !== null && "code" in data && data.code === "FILE_NOT_FOUND";
 }
 
 /**

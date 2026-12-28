@@ -1,14 +1,18 @@
 import { ConvexError, v } from "convex/values";
 import { action, mutation, internalMutation, internalQuery, internalAction } from "./_generated/server";
 import type { ActionCtx } from "./_generated/server";
-import { api, internal } from "./_generated/api";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { auth } from "./auth";
+import { affectedCommit, awaitsAutomaticBuild, isBuildingAutomatically, isTemporaryBuildFailure } from "./lib/automaticBuilds";
+import { commitSummary } from "./lib/commitMessages";
 import { decidePaperRefresh } from "./lib/paperChanges";
+import { determineIfUpToDate } from "./lib/paperHelpers";
 import { isFileNotFoundError } from "./lib/providers/types";
 import { checkUserRateLimit, type UserRateLimitAction } from "./lib/rateLimit";
 import { resolveBackgroundRefreshEnabled } from "./lib/settings";
 import { normalizeRepositorySyncError, summarizeBuildError, summarizeRepositoryError } from "./lib/syncErrors";
+import { updateNoticeSettings } from "./lib/updateNotices";
 
 interface SyncResult {
   updated: boolean;
@@ -18,6 +22,8 @@ interface SyncResult {
   superseded?: boolean;
   reason?: string;
   failed?: boolean;
+  // An automatic build that hit a temporary problem and is tried again later
+  postponed?: boolean;
   fileNotFound?: boolean;
   filePath?: string;
 }
@@ -71,6 +77,16 @@ function getCommitAuthor(
   return latestCommit.authorName;
 }
 
+// An unchanged commit arrives without its message, but the refresh that found
+// it may have stored the message on the paper.
+function getCommitMessage(
+  latestCommit: { sha: string; message?: string },
+  paper: Doc<"papers">
+): string | undefined {
+  return commitSummary(latestCommit.message)
+    ?? (paper.lastAffectedCommitHash === latestCommit.sha ? commitSummary(paper.lastAffectedCommitMessage) : undefined);
+}
+
 // Check if repository is currently syncing (used for optimistic locking)
 export const getRepositorySyncStatus = internalQuery({
   args: { id: v.id("repositories") },
@@ -116,7 +132,7 @@ const SYNC_LOCK_TIMEOUT_MS = 2 * 60 * 1000;
 const BUILD_LOCK_TIMEOUT_MS = 5 * 60 * 1000;
 
 // Generate a unique attempt ID
-function generateAttemptId(): string {
+export function generateAttemptId(): string {
   return `${Date.now()}-${Math.random().toString(36).substring(2, 15)}`;
 }
 
@@ -198,7 +214,8 @@ export const checkAndRecordRateLimit = internalMutation({
       v.literal("refresh_repository"),
       v.literal("build_paper"),
       v.literal("refresh_all_repositories"),
-      v.literal("background_refresh")
+      v.literal("background_refresh"),
+      v.literal("automatic_build")
     ),
   },
   handler: async (ctx, args) => {
@@ -235,6 +252,7 @@ export const tryAcquireBuildLock = internalMutation({
     if (!paper) return { acquired: false, attemptId: null };
 
     const now = Date.now();
+    if (isBuildingAutomatically(paper, now)) return { acquired: false, attemptId: null };
 
     // If already building, check if the lock has timed out
     if (paper.buildStatus === "building") {
@@ -284,12 +302,11 @@ export const releaseBuildLock = internalMutation({
   },
   handler: async (ctx, args) => {
     // If attemptId is provided, validate it first
-    if (args.attemptId) {
-      const paper = await ctx.db.get(args.id);
-      if (paper && paper.currentBuildAttemptId !== args.attemptId) {
-        console.log(`Build attempt ${args.attemptId} superseded, skipping lock release`);
-        return;
-      }
+    const paper = await ctx.db.get(args.id);
+    if (!paper) return;
+    if (args.attemptId && paper.currentBuildAttemptId !== args.attemptId) {
+      console.log(`Build attempt ${args.attemptId} superseded, skipping lock release`);
+      return;
     }
     await ctx.db.patch(args.id, { buildStatus: args.status });
   },
@@ -338,13 +355,11 @@ export const updateRepositoryAfterSync = internalMutation({
     attemptId: v.optional(v.string()),
   },
   handler: async (ctx, args): Promise<{ success: boolean; reason?: string }> => {
+    const repo = await ctx.db.get(args.id);
     // If attemptId is provided, validate it first
-    if (args.attemptId) {
-      const repo = await ctx.db.get(args.id);
-      if (repo && repo.currentSyncAttemptId !== args.attemptId) {
-        console.log(`Sync attempt ${args.attemptId} superseded, skipping repository update`);
-        return { success: false, reason: "superseded" };
-      }
+    if (args.attemptId && repo && repo.currentSyncAttemptId !== args.attemptId) {
+      console.log(`Sync attempt ${args.attemptId} superseded, skipping repository update`);
+      return { success: false, reason: "superseded" };
     }
 
     const patchData: Record<string, unknown> = {
@@ -363,6 +378,29 @@ export const updateRepositoryAfterSync = internalMutation({
     }
 
     await ctx.db.patch(args.id, patchData);
+
+    // Also without a new commit: an earlier build may have been postponed.
+    if (repo?.autoBuildEnabled) {
+      const papers = await ctx.db
+        .query("papers")
+        .withIndex("by_repository", (q) => q.eq("repositoryId", args.id))
+        .collect();
+      let isAnyWaiting = false;
+      for (const paper of papers) {
+        const checked = { ...repo, lastCommitHash: args.lastCommitHash };
+        if (!paper.trackedFileId || determineIfUpToDate(paper, checked) !== false) continue;
+        // Papers without a PDF, and old ones, are outdated without being flagged.
+        // A build that failed for them is not repeated for the same commit.
+        if (paper.needsSync !== true) {
+          if (paper.lastBuildError) continue;
+          await ctx.db.patch(paper._id, { needsSync: true, needsSyncSetAt: Date.now() });
+        }
+        isAnyWaiting ||= awaitsAutomaticBuild({ ...paper, needsSync: true });
+      }
+      if (isAnyWaiting) {
+        await ctx.scheduler.runAfter(0, internal.automaticBuilds.buildNext, { repositoryId: args.id });
+      }
+    }
     return { success: true };
   },
 });
@@ -529,12 +567,7 @@ async function refreshRepositoryForUser(
     const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
       userId,
     });
-    const prefMinutes = preferences.updateCooldownMinutes ?? 30;
-    const cachedNotificationsEnabled = preferences.enabled
-      && preferences.paperUpdated
-      && preferences.backgroundSync
-      && prefMinutes >= 0;
-    const cachedNotificationCooldownMs = Math.max(0, prefMinutes) * 60 * 1000;
+    const noticeSettings = updateNoticeSettings(preferences);
 
     const affectedByCommit = {
       repositoryId,
@@ -543,8 +576,8 @@ async function refreshRepositoryForUser(
       lastAffectedCommitTime: commitTime,
       lastAffectedCommitMessage: latestCommit.message,
       lastAffectedCommitAuthor: commitAuthor,
-      cachedNotificationsEnabled,
-      cachedNotificationCooldownMs,
+      cachedNotificationsEnabled: noticeSettings.enabled,
+      cachedNotificationCooldownMs: noticeSettings.cooldownMs,
     };
 
     for (const paper of papers) {
@@ -667,25 +700,28 @@ export const updatePaperPdfWithBuildLock = internalMutation({
     builtFromCommitHash: v.optional(v.string()),
     builtFromCommitTime: v.optional(v.number()),
     builtFromCommitAuthor: v.optional(v.union(v.string(), v.null())),
+    builtFromCommitMessage: v.optional(v.string()),
+    automatic: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<{ success: boolean; reason?: string }> => {
+    const paper = await ctx.db.get(args.id);
+    if (!paper) return { success: false, reason: "deleted" };
     // If attemptId is provided, validate against paper's build attempt
-    if (args.attemptId) {
-      const paper = await ctx.db.get(args.id);
-      if (paper && paper.currentBuildAttemptId !== args.attemptId) {
-        console.log(`Build attempt ${args.attemptId} superseded, skipping paper PDF update`);
-        return { success: false, reason: "superseded" };
-      }
+    if (args.attemptId && paper.currentBuildAttemptId !== args.attemptId) {
+      console.log(`Build attempt ${args.attemptId} superseded, skipping paper PDF update`);
+      return { success: false, reason: "superseded" };
     }
 
-    // Get current paper to create version history entry
-    const paper = await ctx.db.get(args.id);
-    if (paper?.pdfFileId && paper?.cachedCommitHash) {
-      // Create a version entry for the current (soon to be previous) PDF
+    if (paper.pdfFileId && paper.cachedCommitHash) {
+      // Create a version entry for the current (soon to be previous) PDF.
+      // updatedAt moved when this build started, so the file itself tells when
+      // that PDF was made; cachedCommitHash may be a later, unrelated commit.
+      const storedPdf = await ctx.db.system.get(paper.pdfFileId);
       await ctx.db.insert("paperVersions", {
         paperId: args.id,
-        commitHash: paper.cachedCommitHash,
-        versionCreatedAt: paper.updatedAt || Date.now(),
+        commitHash: paper.builtFromCommitHash ?? paper.cachedCommitHash,
+        commitMessage: paper.builtFromCommitMessage,
+        versionCreatedAt: storedPdf?._creationTime ?? paper.updatedAt,
         pdfFileId: paper.pdfFileId,
         thumbnailFileId: paper.thumbnailFileId,
         fileSize: paper.fileSize,
@@ -701,7 +737,7 @@ export const updatePaperPdfWithBuildLock = internalMutation({
 
     // A refresh may have flagged a newer commit while this build ran. The PDF
     // does not contain that change, so the paper stays outdated.
-    const flaggedDuringBuild = paper?.needsSync === true
+    const flaggedDuringBuild = paper.needsSync === true
       && args.affectedCommitAtStart !== undefined
       && (paper.lastAffectedCommitHash ?? null) !== args.affectedCommitAtStart
       && paper.lastAffectedCommitHash !== args.builtFromCommitHash;
@@ -727,7 +763,7 @@ export const updatePaperPdfWithBuildLock = internalMutation({
 
     // Repository refreshes record which commit changed a paper's inputs; a
     // build only fills in the last-change commit for a paper without one.
-    if (!paper?.lastAffectedCommitHash && args.lastAffectedCommitHash) {
+    if (!paper.lastAffectedCommitHash && args.lastAffectedCommitHash) {
       patchData.lastAffectedCommitHash = args.lastAffectedCommitHash;
       if (args.lastAffectedCommitTime) {
         patchData.lastAffectedCommitTime = args.lastAffectedCommitTime;
@@ -743,6 +779,8 @@ export const updatePaperPdfWithBuildLock = internalMutation({
     // Update builtFromCommit fields (the commit used to build this PDF)
     if (args.builtFromCommitHash) {
       patchData.builtFromCommitHash = args.builtFromCommitHash;
+      // Cleared when unknown: the previous message belongs to another commit.
+      patchData.builtFromCommitMessage = args.builtFromCommitMessage;
     }
     if (args.builtFromCommitTime) {
       patchData.builtFromCommitTime = args.builtFromCommitTime;
@@ -755,29 +793,33 @@ export const updatePaperPdfWithBuildLock = internalMutation({
     await ctx.scheduler.runAfter(0, internal.notifications.notifyBuildCompleted, {
       paperId: args.id,
       status: "success",
+      attemptId: args.attemptId,
+      automatic: args.automatic,
     });
     return { success: true };
   },
 });
 
-// Update paper build error (for paper-level locks)
+// Store why a build failed and release its lock, or clear the previous error
+// when a build starts.
 export const updatePaperBuildError = internalMutation({
   args: {
     id: v.id("papers"),
     error: v.optional(v.string()),
     attemptId: v.optional(v.string()),
+    automatic: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
+    const paper = await ctx.db.get(args.id);
+    if (!paper) return;
     // If attemptId is provided, validate against paper's build attempt
-    if (args.attemptId) {
-      const paper = await ctx.db.get(args.id);
-      if (paper && paper.currentBuildAttemptId !== args.attemptId) {
-        console.log(`Skipping stale error update for paper ${args.id} (build attempt ${args.attemptId} superseded)`);
-        return;
-      }
+    if (args.attemptId && paper.currentBuildAttemptId !== args.attemptId) {
+      console.log(`Skipping stale error update for paper ${args.id} (build attempt ${args.attemptId} superseded)`);
+      return;
     }
     await ctx.db.patch(args.id, {
       lastBuildError: truncateStoredSyncError(args.error),
+      ...(args.error !== undefined && { buildStatus: "error" as const }),
       updatedAt: Date.now(),
     });
     // Builds clear the previous error when they start; only failures notify.
@@ -787,6 +829,7 @@ export const updatePaperBuildError = internalMutation({
       status: "failure",
       error: args.error,
       attemptId: args.attemptId,
+      automatic: args.automatic,
     });
   },
 });
@@ -801,12 +844,15 @@ export const updatePaperCommitOnly = internalMutation({
     buildAttemptId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const paper = await ctx.db.get(args.id);
+    if (!paper) return;
     if (args.buildAttemptId) {
-      const paper = await ctx.db.get(args.id);
-      if (paper && paper.currentBuildAttemptId !== args.buildAttemptId) {
+      if (paper.currentBuildAttemptId !== args.buildAttemptId) {
         console.log(`Skipping stale build commit update for paper ${args.id} (attempt ${args.buildAttemptId} superseded)`);
         return;
       }
+      // A refresh flagged a newer commit after this build found nothing to do.
+      if (paper.needsSync === true) return;
     }
     // If attemptId and repositoryId are provided, validate first to prevent stale updates
     if (args.attemptId && args.repositoryId) {
@@ -909,8 +955,9 @@ export const updatePaperNeedsSync = internalMutation({
     if (args.lastAffectedCommitTime) {
       patchData.lastAffectedCommitTime = args.lastAffectedCommitTime;
     }
-    if (args.lastAffectedCommitMessage) {
-      patchData.lastAffectedCommitMessage = args.lastAffectedCommitMessage;
+    if (args.lastAffectedCommitMessage || (nextAffectedCommit && nextAffectedCommit !== previousAffectedCommit)) {
+      // Cleared when unknown: the previous message belongs to another commit.
+      patchData.lastAffectedCommitMessage = args.lastAffectedCommitMessage || undefined;
     }
     if (args.lastAffectedCommitAuthor && args.lastAffectedCommitAuthor !== null) {
       patchData.lastAffectedCommitAuthor = args.lastAffectedCommitAuthor;
@@ -932,24 +979,23 @@ export const updatePaperNeedsSync = internalMutation({
         const preferences = await ctx.runQuery(internal.notifications.getPreferencesForUserInternal, {
           userId: ownerUserId,
         });
-        const minutes = preferences.updateCooldownMinutes ?? 30;
-        notificationsEnabled = preferences.enabled
-          && preferences.paperUpdated
-          && preferences.backgroundSync
-          && minutes >= 0;
-        cooldownMs = Math.max(0, minutes) * 60 * 1000;
+        const settings = updateNoticeSettings(preferences);
+        notificationsEnabled = settings.enabled;
+        cooldownMs = settings.cooldownMs;
       }
     }
 
     const lastNotifiedAt = paper.lastUpdateNotificationAt ?? 0;
     const cooldownElapsed = cooldownMs <= 0 || now - lastNotifiedAt >= cooldownMs;
     const commitChanged = nextAffectedCommit && nextAffectedCommit !== previousAffectedCommit;
-    const shouldNotify = notificationsEnabled && args.needsSync && (
+    // A paper that is about to be built is announced once its PDF is ready.
+    const shouldNotify = notificationsEnabled && args.needsSync && !repo?.autoBuildEnabled && (
       !wasNeedsSync || (commitChanged && cooldownElapsed)
     );
 
     if (shouldNotify) {
       patchData.lastUpdateNotificationAt = now;
+      patchData.announcedCommitHash = nextAffectedCommit ?? affectedCommit(paper);
     }
 
     await ctx.db.patch(args.id, patchData);
@@ -962,273 +1008,285 @@ export const updatePaperNeedsSync = internalMutation({
   },
 });
 
-// Build a single paper - compile/fetch its PDF using paper-level locks
+interface PaperBuild {
+  paper: Doc<"papers">;
+  trackedFile: Doc<"trackedFiles">;
+  repository: Doc<"repositories">;
+  userId: Id<"users">;
+  attemptId: string;
+  force?: boolean;
+  automatic?: { isLastAttempt: boolean };
+  isRetry?: boolean;
+}
+
+// Build a single paper - compile/fetch its PDF using paper-level locks.
+// Shared by the web, mobile and automatic builds; the caller authenticates the
+// user. Automatic builds already hold the build lock.
+export async function buildPaperForUser(
+  ctx: ActionCtx,
+  args: {
+    paperId: Id<"papers">;
+    userId: Id<"users">;
+    force?: boolean;
+    automatic?: { attemptId: string; isLastAttempt: boolean };
+  }
+): Promise<SyncResult> {
+  // Get paper and related data
+  const paper = await ctx.runQuery(internal.git.getPaper, { id: args.paperId });
+  if (!paper) throw new Error("Paper not found");
+
+  if (!paper.trackedFileId || !paper.repositoryId) {
+    throw new ConvexError("Paper is not linked to a repository");
+  }
+
+  const trackedFile = await ctx.runQuery(internal.git.getTrackedFile, { id: paper.trackedFileId });
+  if (!trackedFile) throw new Error("Tracked file not found");
+
+  const repository = await ctx.runQuery(internal.git.getRepository, { id: paper.repositoryId });
+  if (!repository) throw new Error("Repository not found");
+  if (repository.userId !== args.userId) {
+    throw new Error("Unauthorized");
+  }
+  if (trackedFile.repositoryId !== repository._id) {
+    throw new Error("Invalid paper configuration");
+  }
+
+  const lock: { attemptId: string | null } = args.automatic
+    // Allows concurrent builds of different papers
+    ?? await ctx.runMutation(internal.sync.tryAcquireBuildLock, { id: args.paperId });
+  if (!lock.attemptId) {
+    // Paper is already building - return gracefully instead of throwing
+    return { updated: false, skipped: true, reason: "Paper is already building" };
+  }
+  const attemptId = lock.attemptId;
+
+  // Clear any previous build error at the start
+  await ctx.runMutation(internal.sync.updatePaperBuildError, {
+    id: args.paperId,
+    error: undefined,
+    attemptId,
+  });
+
+  try {
+    return await runPaperBuild(ctx, {
+      paper,
+      trackedFile,
+      repository,
+      userId: args.userId,
+      attemptId,
+      force: args.force,
+      automatic: args.automatic,
+    });
+  } finally {
+    if (repository.autoBuildEnabled && !args.automatic) {
+      await ctx.runMutation(internal.automaticBuilds.continueAfterManualBuild, {
+        paperId: args.paperId,
+        affectedCommitAtStart: affectedCommit(paper),
+      });
+    }
+  }
+}
+
+// The part of a build that runs while the paper's build lock is held.
+async function runPaperBuild(ctx: ActionCtx, build: PaperBuild): Promise<SyncResult> {
+  const { paper, trackedFile, repository, userId, attemptId, force } = build;
+  const paperId = paper._id;
+  const automatic = build.automatic !== undefined;
+
+  try {
+    // Fetch latest commit to check if we need to update
+    // Don't pass knownSha when force=true so we always get full commit info including author
+    let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
+      gitUrl: repository.gitUrl,
+      branch: repository.defaultBranch,
+      knownSha: force ? undefined : repository.lastCommitHash,
+      userId,
+    });
+
+    if (!force && latestCommit.unchanged && !repository.lastCommitTime) {
+      latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
+        gitUrl: repository.gitUrl,
+        branch: repository.defaultBranch,
+        userId,
+      });
+    }
+
+    // Validate attempt before expensive operations
+    const isStillValid = await ctx.runQuery(internal.sync.validateBuildAttempt, { paperId, attemptId });
+    if (!isStillValid) {
+      console.log(`Build attempt ${attemptId} was superseded before paper build`);
+      return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    // Avoid duplicate work for an already built commit (force always rebuilds).
+    const builtCommit = trackedFile.pdfSourceType === "compile"
+      ? paper.builtFromCommitHash
+      : paper.cachedCommitHash;
+    if (!force && !paper.lastBuildError && !paper.lastSyncError && paper.needsSync !== true &&
+        builtCommit === latestCommit.sha && paper.pdfFileId) {
+      // Clear needsSync flag since we're up to date, then release lock
+      await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
+        id: paperId,
+        cachedCommitHash: latestCommit.sha,
+        buildAttemptId: attemptId,
+      });
+      await ctx.runMutation(internal.sync.releaseBuildLock, { id: paperId, status: "idle", attemptId });
+      return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    let storageId: string;
+    let fileSize: number;
+    let dependencies: Array<{ path: string; hash: string }> | undefined;
+    let dependencyPaths: string[] | undefined;
+    let dependenciesComplete: boolean | undefined;
+    let pdfBlobHash: string | undefined;
+
+    if (trackedFile.pdfSourceType === "compile") {
+      // Compile LaTeX - returns storage ID directly
+      const result = await ctx.runAction(internal.latex.compileLatexInternal, {
+        gitUrl: repository.gitUrl,
+        filePath: trackedFile.filePath,
+        branch: repository.defaultBranch,
+        paperId,
+        userId,
+        compiler: trackedFile.compiler ?? "pdflatex",
+        commitHash: latestCommit.sha,
+      });
+      storageId = result.storageId;
+      fileSize = result.size;
+      dependencies = result.dependencies;
+      dependencyPaths = result.dependencyPaths;
+      dependenciesComplete = result.dependenciesComplete;
+    } else {
+      // Fetch committed PDF and store directly to Convex storage
+      const result = await ctx.runAction(internal.git.fetchAndStoreFileInternal, {
+        gitUrl: repository.gitUrl,
+        filePath: trackedFile.filePath,
+        branch: repository.defaultBranch,
+        commitHash: latestCommit.sha,
+        userId,
+        contentType: "application/pdf",
+      });
+      storageId = result.storageId;
+      fileSize = result.size;
+      pdfBlobHash = result.blobHash;
+    }
+
+    // Compute commit time for last affected tracking
+    const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
+    const commitAuthor = getCommitAuthor(latestCommit, repository.lastCommitAuthor);
+
+    // Update paper with new PDF using paper-level lock validation (also clears errors and buildStatus)
+    const updateResult = await ctx.runMutation(internal.sync.updatePaperPdfWithBuildLock, {
+      id: paperId,
+      pdfFileId: storageId as Id<"_storage">,
+      cachedCommitHash: latestCommit.sha,
+      fileSize,
+      cachedDependencies: dependencies,
+      cachedDependencyPaths: dependencyPaths,
+      cachedDependenciesComplete: dependenciesComplete,
+      cachedPdfBlobHash: pdfBlobHash,
+      attemptId,
+      lastAffectedCommitHash: latestCommit.sha,
+      lastAffectedCommitTime: commitTime,
+      lastAffectedCommitMessage: latestCommit.message,
+      lastAffectedCommitAuthor: commitAuthor,
+      affectedCommitAtStart: paper.lastAffectedCommitHash ?? null,
+      builtFromCommitHash: latestCommit.sha,
+      builtFromCommitTime: commitTime,
+      builtFromCommitAuthor: commitAuthor,
+      builtFromCommitMessage: getCommitMessage(latestCommit, paper),
+      automatic,
+    });
+
+    if (!updateResult.success) {
+      console.log(`Build attempt ${attemptId} was superseded at paper PDF update`);
+      try {
+        await ctx.storage.delete(storageId as Id<"_storage">);
+      } catch {
+        // Storage file may already be deleted; ignore cleanup failure
+      }
+      return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
+    }
+
+    // Generate thumbnail (non-blocking, errors are logged but don't fail build)
+    try {
+      await ctx.runAction(internal.thumbnail.generateThumbnail, {
+        pdfFileId: storageId as Id<"_storage">,
+        paperId,
+      });
+    } catch (error) {
+      console.error("Thumbnail generation failed:", error);
+    }
+
+    return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
+  } catch (error) {
+    // Check if file was not found (deleted from repository)
+    if (isFileNotFoundError(error)) {
+      // For compile-type PDFs, retry once after a delay (file might be mid-rename/update)
+      if (trackedFile.pdfSourceType === "compile" && !build.isRetry) {
+        console.log(`File not found for compile paper ${paperId}, retrying in 5s...`);
+        await new Promise((resolve) => setTimeout(resolve, 5000));
+        const currentPaper = await ctx.runQuery(internal.git.getPaper, { id: paperId });
+        return runPaperBuild(ctx, { ...build, paper: currentPaper ?? paper, isRetry: true });
+      }
+
+      const { filePath } = error.data;
+      // Don't throw - paper keeps its last PDF
+      await ctx.runMutation(internal.sync.updatePaperBuildError, {
+        id: paperId,
+        error: `Source file not found: ${filePath}. The file may have been deleted or renamed in the repository.`,
+        attemptId,
+        automatic,
+      });
+
+      console.log(`File not found for paper ${paperId}: ${filePath}`);
+      return { updated: false, fileNotFound: true, filePath };
+    }
+
+    // Nobody is waiting for an automatic build, so a busy or unreachable
+    // service is not worth an error until the attempts are used up.
+    if (build.automatic && !build.automatic.isLastAttempt && isTemporaryBuildFailure(error)) {
+      console.log(`Automatic build of paper ${paperId} postponed: ${summarizeBuildError(error)}`);
+      await ctx.runMutation(internal.automaticBuilds.postpone, { paperId, attemptId });
+      return { updated: false, postponed: true };
+    }
+
+    // Store the error on the paper for UI display
+    const errorMessage = error instanceof Error ? error.message : "Build failed";
+    await ctx.runMutation(internal.sync.updatePaperBuildError, {
+      id: paperId,
+      error: errorMessage,
+      attemptId,
+      automatic,
+    });
+    throw new ConvexError(summarizeBuildError(error));
+  }
+}
+
+async function requireBuildQuota(ctx: ActionCtx, userId: Id<"users">): Promise<void> {
+  const rateLimitResult = await ctx.runMutation(internal.sync.checkAndRecordRateLimit, {
+    userId,
+    action: "build_paper",
+  });
+  if (!rateLimitResult.allowed) {
+    throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
+  }
+}
+
 // (renamed from syncPaper for clearer terminology, uses paper-level locks instead of repo-level)
 export const buildPaper = action({
   args: {
     paperId: v.id("papers"),
     force: v.optional(v.boolean()),
-    isRetry: v.optional(v.boolean()), // Internal: set when retrying after file-not-found
   },
   handler: async (ctx, args): Promise<SyncResult> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       throw new Error("Not authenticated");
     }
-
-    // Check rate limit for build operations
-    const rateLimitResult = await ctx.runMutation(internal.sync.checkAndRecordRateLimit, {
-      userId,
-      action: "build_paper",
-    });
-    if (!rateLimitResult.allowed) {
-      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
-    }
-
-    // Get paper and related data
-    const paper = await ctx.runQuery(internal.git.getPaper, { id: args.paperId });
-    if (!paper) throw new Error("Paper not found");
-
-    if (!paper.trackedFileId || !paper.repositoryId) {
-      throw new ConvexError("Paper is not linked to a repository");
-    }
-
-    const trackedFile = await ctx.runQuery(internal.git.getTrackedFile, { id: paper.trackedFileId });
-    if (!trackedFile) throw new Error("Tracked file not found");
-
-    const repository = await ctx.runQuery(internal.git.getRepository, { id: paper.repositoryId });
-    if (!repository) throw new Error("Repository not found");
-    if (repository.userId !== userId) {
-      throw new Error("Unauthorized");
-    }
-    if (trackedFile.repositoryId !== repository._id || paper.repositoryId !== repository._id) {
-      throw new Error("Invalid paper configuration");
-    }
-
-    // Try to acquire paper-level build lock (allows concurrent builds of different papers)
-    const lockResult = await ctx.runMutation(internal.sync.tryAcquireBuildLock, {
-      id: args.paperId,
-    });
-
-    if (!lockResult.acquired || !lockResult.attemptId) {
-      // Paper is already building - return gracefully instead of throwing
-      return { updated: false, skipped: true, reason: "Paper is already building" };
-    }
-
-    const attemptId = lockResult.attemptId;
-
-    // Clear any previous build error at the start
-    await ctx.runMutation(internal.sync.updatePaperBuildError, {
-      id: args.paperId,
-      error: undefined,
-      attemptId,
-    });
-
-    try {
-      // Fetch latest commit to check if we need to update
-      // Don't pass knownSha when force=true so we always get full commit info including author
-      let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-        gitUrl: repository.gitUrl,
-        branch: repository.defaultBranch,
-        knownSha: args.force ? undefined : repository.lastCommitHash,
-      });
-
-      if (!args.force && latestCommit.unchanged && !repository.lastCommitTime) {
-        latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-          gitUrl: repository.gitUrl,
-          branch: repository.defaultBranch,
-        });
-      }
-
-      // Validate attempt before expensive operations
-      const isStillValid = await ctx.runQuery(internal.sync.validateBuildAttempt, {
-        paperId: args.paperId,
-        attemptId,
-      });
-      if (!isStillValid) {
-        console.log(`Build attempt ${attemptId} was superseded before paper build`);
-        return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Avoid duplicate work for an already built commit (force always rebuilds).
-      const builtCommit = trackedFile.pdfSourceType === "compile"
-        ? paper.builtFromCommitHash
-        : paper.cachedCommitHash;
-      if (!args.force && !paper.lastBuildError && !paper.lastSyncError && paper.needsSync !== true &&
-          builtCommit === latestCommit.sha && paper.pdfFileId) {
-        // Clear needsSync flag since we're up to date, then release lock
-        await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-          id: args.paperId,
-          cachedCommitHash: latestCommit.sha,
-          buildAttemptId: attemptId,
-        });
-        await ctx.runMutation(internal.sync.releaseBuildLock, {
-          id: args.paperId,
-          status: "idle",
-          attemptId,
-        });
-        return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Validate attempt before expensive compile/fetch operations
-      const isStillValidBeforeCompile = await ctx.runQuery(internal.sync.validateBuildAttempt, {
-        paperId: args.paperId,
-        attemptId,
-      });
-      if (!isStillValidBeforeCompile) {
-        console.log(`Build attempt ${attemptId} was superseded before compile/fetch`);
-        return { updated: false, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      let storageId: string;
-      let fileSize: number;
-      let dependencies: Array<{ path: string; hash: string }> | undefined;
-      let dependencyPaths: string[] | undefined;
-      let dependenciesComplete: boolean | undefined;
-      let pdfBlobHash: string | undefined;
-
-      if (trackedFile.pdfSourceType === "compile") {
-        // Compile LaTeX - returns storage ID directly
-        const result = await ctx.runAction(internal.latex.compileLatexInternal, {
-          gitUrl: repository.gitUrl,
-          filePath: trackedFile.filePath,
-          branch: repository.defaultBranch,
-          paperId: args.paperId,
-          compiler: trackedFile.compiler ?? "pdflatex",
-          commitHash: latestCommit.sha,
-        });
-        storageId = result.storageId;
-        fileSize = result.size;
-        dependencies = result.dependencies;
-        dependencyPaths = result.dependencyPaths;
-        dependenciesComplete = result.dependenciesComplete;
-      } else {
-        // Fetch committed PDF and store directly to Convex storage
-        const result = await ctx.runAction(internal.git.fetchAndStoreFileInternal, {
-          gitUrl: repository.gitUrl,
-          filePath: trackedFile.filePath,
-          branch: repository.defaultBranch,
-          contentType: "application/pdf",
-        });
-        storageId = result.storageId;
-        fileSize = result.size;
-
-        // For committed PDFs, fetch and store the blob hash for future change detection
-        try {
-          const hashes = await ctx.runAction(internal.git.fetchFileHashBatchInternal, {
-            gitUrl: repository.gitUrl,
-            filePaths: [trackedFile.filePath],
-            branch: repository.defaultBranch,
-          });
-          pdfBlobHash = hashes[trackedFile.filePath] ?? undefined;
-        } catch (error) {
-          console.log(`Could not fetch PDF blob hash: ${error}`);
-        }
-      }
-
-      // Compute commit time for last affected tracking
-      const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
-
-      // Update paper with new PDF using paper-level lock validation (also clears errors and buildStatus)
-      const updateResult = await ctx.runMutation(internal.sync.updatePaperPdfWithBuildLock, {
-        id: args.paperId,
-        pdfFileId: storageId as Id<"_storage">,
-        cachedCommitHash: latestCommit.sha,
-        fileSize,
-        cachedDependencies: dependencies,
-        cachedDependencyPaths: dependencyPaths,
-        cachedDependenciesComplete: dependenciesComplete,
-        cachedPdfBlobHash: pdfBlobHash,
-        attemptId,
-        lastAffectedCommitHash: latestCommit.sha,
-        lastAffectedCommitTime: commitTime,
-        lastAffectedCommitMessage: latestCommit.message,
-        lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-        affectedCommitAtStart: paper.lastAffectedCommitHash ?? null,
-        builtFromCommitHash: latestCommit.sha,
-        builtFromCommitTime: commitTime,
-        builtFromCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-      });
-
-      if (!updateResult.success) {
-        console.log(`Build attempt ${attemptId} was superseded at paper PDF update`);
-        try {
-          await ctx.storage.delete(storageId as Id<"_storage">);
-        } catch {
-          // Storage file may already be deleted; ignore cleanup failure
-        }
-        return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Generate thumbnail (non-blocking, errors are logged but don't fail build)
-      try {
-        await ctx.runAction(internal.thumbnail.generateThumbnail, {
-          pdfFileId: storageId as Id<"_storage">,
-          paperId: args.paperId,
-        });
-      } catch (error) {
-        console.error("Thumbnail generation failed:", error);
-      }
-
-      return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-    } catch (error) {
-      // Check if file was not found (deleted from repository)
-      if (isFileNotFoundError(error)) {
-        // For compile-type PDFs, retry once after a delay (file might be mid-rename/update)
-        if (trackedFile.pdfSourceType === "compile" && !args.isRetry) {
-          console.log(`File not found for compile paper ${args.paperId}, retrying in 5s...`);
-
-          // Wait 5 seconds before retry
-          await new Promise((resolve) => setTimeout(resolve, 5000));
-
-          await ctx.runMutation(internal.sync.releaseBuildLock, {
-            id: args.paperId,
-            status: "idle",
-            attemptId,
-          });
-
-          // Recursive call with retry flag to prevent infinite retries
-          return ctx.runAction(api.sync.buildPaper, {
-            paperId: args.paperId,
-            force: args.force,
-            isRetry: true,
-          });
-        }
-
-        const errorMessage = `Source file not found: ${error.filePath}. The file may have been deleted or renamed in the repository.`;
-        await ctx.runMutation(internal.sync.updatePaperBuildError, {
-          id: args.paperId,
-          error: errorMessage,
-          attemptId,
-        });
-
-        // Release lock with error status, but don't throw - paper keeps its last PDF
-        await ctx.runMutation(internal.sync.releaseBuildLock, {
-          id: args.paperId,
-          status: "error",
-          attemptId,
-        });
-
-        console.log(`File not found for paper ${args.paperId}: ${error.filePath}`);
-        return { updated: false, fileNotFound: true, filePath: error.filePath };
-      }
-
-      // Store the error on the paper for UI display
-      const errorMessage = error instanceof Error ? error.message : "Build failed";
-      await ctx.runMutation(internal.sync.updatePaperBuildError, {
-        id: args.paperId,
-        error: errorMessage,
-        attemptId,
-      });
-
-      // Release lock on failure with error status
-      await ctx.runMutation(internal.sync.releaseBuildLock, {
-        id: args.paperId,
-        status: "error",
-        attemptId,
-      });
-      throw new ConvexError(summarizeBuildError(error));
-    }
+    await requireBuildQuota(ctx, userId);
+    return buildPaperForUser(ctx, { paperId: args.paperId, userId, force: args.force });
   },
 });
 
@@ -1240,195 +1298,9 @@ export const buildPaperForMobile = internalAction({
     force: v.optional(v.boolean()),
   },
   handler: async (ctx, args): Promise<SyncResult> => {
-    const paperId = args.paperId as Id<"papers">;
     const userId = args.userId as Id<"users">;
-
-    // Check rate limit for build operations
-    const rateLimitResult = await ctx.runMutation(internal.sync.checkAndRecordRateLimit, {
-      userId,
-      action: "build_paper",
-    });
-    if (!rateLimitResult.allowed) {
-      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
-    }
-
-    // Get paper and verify ownership
-    const paper = await ctx.runQuery(internal.git.getPaper, { id: paperId });
-    if (!paper) throw new Error("Paper not found");
-
-    if (!paper.trackedFileId || !paper.repositoryId) {
-      throw new ConvexError("Paper is not linked to a repository");
-    }
-
-    const repository = await ctx.runQuery(internal.git.getRepository, { id: paper.repositoryId });
-    if (!repository) throw new Error("Repository not found");
-    if (repository.userId !== userId) {
-      throw new Error("Unauthorized");
-    }
-
-    const trackedFile = await ctx.runQuery(internal.git.getTrackedFile, { id: paper.trackedFileId });
-    if (!trackedFile) throw new Error("Tracked file not found");
-
-    // Try to acquire build lock
-    const lockResult = await ctx.runMutation(internal.sync.tryAcquireBuildLock, {
-      id: paperId,
-    });
-
-    if (!lockResult.acquired || !lockResult.attemptId) {
-      return { updated: false, skipped: true, reason: "Paper is already building" };
-    }
-
-    const attemptId = lockResult.attemptId;
-
-    // Clear previous build error
-    await ctx.runMutation(internal.sync.updatePaperBuildError, {
-      id: paperId,
-      error: undefined,
-      attemptId,
-    });
-
-    try {
-      // Fetch latest commit - pass userId for mobile auth
-      let latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-        gitUrl: repository.gitUrl,
-        branch: repository.defaultBranch,
-        knownSha: repository.lastCommitHash,
-        userId,
-      });
-
-      if (!args.force && latestCommit.unchanged && !repository.lastCommitTime) {
-        latestCommit = await ctx.runAction(internal.git.fetchLatestCommitInternal, {
-          gitUrl: repository.gitUrl,
-          branch: repository.defaultBranch,
-          userId,
-        });
-      }
-
-      // Avoid duplicate work for an already built commit (force always rebuilds).
-      const builtCommit = trackedFile.pdfSourceType === "compile"
-        ? paper.builtFromCommitHash
-        : paper.cachedCommitHash;
-      if (!args.force && !paper.lastBuildError && !paper.lastSyncError && paper.needsSync !== true &&
-          builtCommit === latestCommit.sha && paper.pdfFileId) {
-        await ctx.runMutation(internal.sync.updatePaperCommitOnly, {
-          id: paperId,
-          cachedCommitHash: latestCommit.sha,
-          buildAttemptId: attemptId,
-        });
-        await ctx.runMutation(internal.sync.releaseBuildLock, {
-          id: paperId,
-          status: "idle",
-          attemptId,
-        });
-        return { updated: false, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      let storageId: string;
-      let fileSize: number;
-      let dependencies: Array<{ path: string; hash: string }> | undefined;
-      let dependencyPaths: string[] | undefined;
-      let dependenciesComplete: boolean | undefined;
-
-      if (trackedFile.pdfSourceType === "compile") {
-        const result = await ctx.runAction(internal.latex.compileLatexInternal, {
-          gitUrl: repository.gitUrl,
-          filePath: trackedFile.filePath,
-          branch: repository.defaultBranch,
-          paperId: paperId,
-          userId, // Pass userId for mobile auth
-          compiler: trackedFile.compiler ?? "pdflatex",
-          commitHash: latestCommit.sha,
-        });
-        storageId = result.storageId;
-        fileSize = result.size;
-        dependencies = result.dependencies;
-        dependencyPaths = result.dependencyPaths;
-        dependenciesComplete = result.dependenciesComplete;
-      } else {
-        // Fetch committed PDF and store directly to Convex storage
-        const result = await ctx.runAction(internal.git.fetchAndStoreFileInternal, {
-          gitUrl: repository.gitUrl,
-          filePath: trackedFile.filePath,
-          branch: repository.defaultBranch,
-          userId, // Pass userId for mobile auth
-          contentType: "application/pdf",
-        });
-        storageId = result.storageId;
-        fileSize = result.size;
-      }
-
-      const commitTime = getCommitTime(latestCommit, repository.lastCommitTime);
-
-      const updateResult = await ctx.runMutation(internal.sync.updatePaperPdfWithBuildLock, {
-        id: paperId,
-        pdfFileId: storageId as Id<"_storage">,
-        cachedCommitHash: latestCommit.sha,
-        fileSize,
-        cachedDependencies: dependencies,
-        cachedDependencyPaths: dependencyPaths,
-        cachedDependenciesComplete: dependenciesComplete,
-        attemptId,
-        lastAffectedCommitHash: latestCommit.sha,
-        lastAffectedCommitTime: commitTime,
-        lastAffectedCommitMessage: latestCommit.message,
-        lastAffectedCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-        affectedCommitAtStart: paper.lastAffectedCommitHash ?? null,
-        builtFromCommitHash: latestCommit.sha,
-        builtFromCommitTime: commitTime,
-        builtFromCommitAuthor: getCommitAuthor(latestCommit, repository.lastCommitAuthor),
-      });
-
-      if (!updateResult.success) {
-        try {
-          await ctx.storage.delete(storageId as Id<"_storage">);
-        } catch {
-          // Storage file may already be deleted; ignore cleanup failure
-        }
-        return { updated: true, commitHash: latestCommit.sha, superseded: true, dateIsFallback: latestCommit.dateIsFallback };
-      }
-
-      // Generate thumbnail
-      try {
-        await ctx.runAction(internal.thumbnail.generateThumbnail, {
-          pdfFileId: storageId as Id<"_storage">,
-          paperId: paperId,
-        });
-      } catch (error) {
-        console.error("Thumbnail generation failed:", error);
-      }
-
-      return { updated: true, commitHash: latestCommit.sha, dateIsFallback: latestCommit.dateIsFallback };
-    } catch (error) {
-      // Check if file was not found (deleted from repository)
-      if (isFileNotFoundError(error)) {
-        const errorMessage = `Source file not found: ${error.filePath}. The file may have been deleted or renamed in the repository.`;
-        await ctx.runMutation(internal.sync.updatePaperBuildError, {
-          id: paperId,
-          error: errorMessage,
-          attemptId,
-        });
-        await ctx.runMutation(internal.sync.releaseBuildLock, {
-          id: paperId,
-          status: "error",
-          attemptId,
-        });
-        console.log(`File not found for paper ${paperId}: ${error.filePath}`);
-        return { updated: false, fileNotFound: true, filePath: error.filePath };
-      }
-
-      const errorMessage = error instanceof Error ? error.message : "Build failed";
-      await ctx.runMutation(internal.sync.updatePaperBuildError, {
-        id: paperId,
-        error: errorMessage,
-        attemptId,
-      });
-      await ctx.runMutation(internal.sync.releaseBuildLock, {
-        id: paperId,
-        status: "error",
-        attemptId,
-      });
-      throw new ConvexError(summarizeBuildError(error));
-    }
+    await requireBuildQuota(ctx, userId);
+    return buildPaperForUser(ctx, { paperId: args.paperId as Id<"papers">, userId, force: args.force });
   },
 });
 

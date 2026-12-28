@@ -11,13 +11,15 @@ export function buildCompletionMessage(args: {
   paperId: string;
   paperTitle: string;
   error?: string;
+  automatic?: boolean;
 }) {
-  const title = args.status === "success" ? "Build completed" : "Build failed";
+  const success = args.automatic ? "Paper updated" : "Build completed";
+  const title = args.status === "success" ? success : "Build failed";
   const characters = Array.from(args.paperTitle || "Paper");
   const paperTitle = characters.length > 160 ? characters.slice(0, 160).join("") + "…" : characters.join("");
   return {
     title,
-    body: args.status === "success" ? `${paperTitle} is ready.` : `${paperTitle} failed to build.`,
+    body: args.status === "success" ? (args.automatic ? `The new PDF of ${paperTitle} is ready.` : `${paperTitle} is ready.`) : `${paperTitle} failed to build.`,
     data: {
       event: "build_completed",
       status: args.status,

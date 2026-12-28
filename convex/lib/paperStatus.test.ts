@@ -47,7 +47,7 @@ it("notifies only about build failures, not the error reset when a build starts"
   expect(await scheduled()).toEqual([]);
 
   await t.mutation(internal.sync.updatePaperBuildError, { id: paperId, error: "Undefined control sequence", attemptId: "build" });
-  expect((await getPaper())?.lastBuildError).toBe("Undefined control sequence");
+  expect(await getPaper()).toMatchObject({ lastBuildError: "Undefined control sequence", buildStatus: "error" });
   expect((await scheduled()).map(job => job.name)).toEqual(["notifications:notifyBuildCompleted"]);
 });
 
@@ -101,6 +101,22 @@ it("keeps a paper outdated when a refresh flagged a newer commit during its buil
   expect(await getPaper()).toMatchObject({ needsSync: true, lastAffectedCommitHash: "newer", builtFromCommitHash: "head" });
 });
 
+it("keeps a change that was flagged while a build found nothing to do", async () => {
+  const { t, paperId, getPaper } = await setup({ needsSync: true, lastAffectedCommitHash: "newer", cachedCommitHash: "old" });
+  await t.mutation(internal.sync.updatePaperCommitOnly, { id: paperId, cachedCommitHash: "old", buildAttemptId: "build" });
+  expect((await getPaper())?.needsSync).toBe(true);
+});
+
+it("does not keep the message of an earlier commit", async () => {
+  const { t, repositoryId, paperId, getPaper } = await setup({ lastAffectedCommitHash: "c1", lastAffectedCommitMessage: "Edit intro" });
+  await t.mutation(internal.sync.updatePaperNeedsSync, {
+    id: paperId, needsSync: true, repositoryId, attemptId: "sync", lastAffectedCommitHash: "c2", lastAffectedCommitMessage: "",
+    cachedNotificationsEnabled: true, cachedNotificationCooldownMs: 0,
+  });
+  expect(await getPaper()).toMatchObject({ lastAffectedCommitHash: "c2", announcedCommitHash: "c2" });
+  expect((await getPaper())?.lastAffectedCommitMessage).toBeUndefined();
+});
+
 it("records the first build's commit as the last change", async () => {
   const { t, paperId, getPaper } = await setup({ needsSync: true });
   const pdfFileId = await t.run(ctx => ctx.storage.store(new Blob(["%PDF-1.4"])));
@@ -128,4 +144,46 @@ it("stores why a repository check failed and clears it after a successful one", 
   const recovered = await getRepository();
   expect(recovered?.syncStatus).toBe("idle");
   expect(recovered?.lastSyncError).toBeUndefined();
+});
+
+it("archives a replaced PDF with its own commit, message and date", async () => {
+  const { t, paperId, getPaper } = await setup();
+  const store = () => t.run(ctx => ctx.storage.store(new Blob(["%PDF-1.4"])));
+  const build = { id: paperId, fileSize: 8, attemptId: "build" };
+  const hour = 3_600_000;
+  const firstBuild = Date.now() + hour;
+  vi.setSystemTime(firstBuild);
+  await t.mutation(internal.sync.updatePaperPdfWithBuildLock, {
+    ...build, pdfFileId: await store(), cachedCommitHash: "c1", builtFromCommitHash: "c1", builtFromCommitMessage: "Fix proof",
+  });
+  // An unrelated commit advances the checked commit, and starting a build moves updatedAt.
+  await t.mutation(internal.sync.updatePaperCommitOnly, { id: paperId, cachedCommitHash: "c2" });
+  vi.setSystemTime(firstBuild + 8 * hour);
+  await t.mutation(internal.sync.updatePaperBuildError, { id: paperId, error: undefined, attemptId: "build" });
+  await t.mutation(internal.sync.updatePaperPdfWithBuildLock, {
+    ...build, pdfFileId: await store(), cachedCommitHash: "c3", builtFromCommitHash: "c3",
+  });
+
+  const versions = await t.run(ctx => ctx.db.query("paperVersions").collect());
+  expect(versions).toHaveLength(1);
+  expect(versions[0]).toMatchObject({ commitHash: "c1", commitMessage: "Fix proof" });
+  expect(versions[0].versionCreatedAt).toBeLessThan(firstBuild + hour);
+  expect((await getPaper())?.builtFromCommitMessage).toBeUndefined();
+});
+
+it("keeps the previous version of a paper that was not rebuilt for a long time", async () => {
+  const { t, paperId } = await setup();
+  const day = 86_400_000;
+  const addVersion = (age: number) => t.run(async ctx => ctx.db.insert("paperVersions", {
+    paperId, commitHash: "c1", versionCreatedAt: Date.now() - age, pdfFileId: await ctx.storage.store(new Blob(["%PDF-1.4"])),
+  }));
+  const versions = () => t.run(ctx => ctx.db.query("paperVersions").collect());
+  await addVersion(200 * day);
+  await t.mutation(internal.papers.cleanupOldVersions, { paperId });
+  expect(await versions()).toHaveLength(1);
+
+  vi.setSystemTime(Date.now() + 91 * day);
+  await addVersion(0);
+  await t.mutation(internal.papers.cleanupOldVersions, { paperId });
+  expect(await versions()).toHaveLength(1);
 });

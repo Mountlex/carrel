@@ -61,6 +61,33 @@ export const list = query({
   },
 });
 
+// The library as the mobile apps read it, live or over HTTP. The iOS app saves
+// both, so they must contain the same fields.
+function mobilePapers(papers: Awaited<ReturnType<typeof fetchUserPapers>>["papers"]) {
+  return sortPapersByTime(papers.map(({ paper, repository, trackedFile, thumbnailUrl, pdfUrl, isUpToDate }) => ({
+    _id: paper._id,
+    _creationTime: paper._creationTime,
+    title: paper.title,
+    authors: paper.authors,
+    thumbnailUrl,
+    pdfUrl,
+    isUpToDate,
+    buildStatus: paper.buildStatus,
+    compilationProgress: paper.compilationProgress,
+    lastSyncError: paperError(paper),
+    isPublic: paper.isPublic,
+    shareSlug: paper.shareSlug,
+    repositoryId: repository?._id ?? null,
+    repositoryName: repository?.name ?? null,
+    trackedFileId: trackedFile?._id ?? null,
+    pdfSourceType: trackedFile?.pdfSourceType ?? null,
+    lastAffectedCommitTime: paper.lastAffectedCommitTime,
+    lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
+    createdAt: paper._creationTime,
+    updatedAt: paper.updatedAt,
+  })));
+}
+
 // List all papers for the currently authenticated user (for mobile/SDK)
 export const listMine = query({
   args: {},
@@ -75,28 +102,7 @@ export const listMine = query({
     const { papers } = await fetchUserPapers(ctx, userId);
     console.log("papers:listMine - Found", papers.length, "papers for user", userId);
 
-    // Transform to format expected by mobile app
-    return sortPapersByTime(papers.map(({ paper, repository, trackedFile, thumbnailUrl, pdfUrl, isUpToDate }) => ({
-      _id: paper._id,
-      _creationTime: paper._creationTime,
-      title: paper.title,
-      authors: paper.authors,
-      thumbnailUrl,
-      pdfUrl,
-      isUpToDate,
-      buildStatus: paper.buildStatus,
-      compilationProgress: paper.compilationProgress,
-      lastSyncError: paperError(paper),
-      isPublic: paper.isPublic,
-      shareSlug: paper.shareSlug,
-      repositoryId: repository?._id ?? null,
-      repositoryName: repository?.name ?? null,
-      trackedFileId: trackedFile?._id ?? null,
-      lastAffectedCommitTime: paper.lastAffectedCommitTime,
-      lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
-      createdAt: paper._creationTime,
-      updatedAt: paper.updatedAt,
-    })));
+    return mobilePapers(papers);
   },
 });
 
@@ -263,26 +269,7 @@ export const listForMobile = internalQuery({
     const userId = args.userId as Id<"users">;
     const { papers } = await fetchUserPapers(ctx, userId);
 
-    // Transform to mobile-specific format (simpler, no repository details)
-    const enrichedPapers = papers.map(({ paper, trackedFile, thumbnailUrl, pdfUrl, isUpToDate }) => ({
-      _id: paper._id,
-      title: paper.title,
-      authors: paper.authors,
-      thumbnailUrl,
-      pdfUrl,
-      isUpToDate,
-      buildStatus: paper.buildStatus,
-      compilationProgress: paper.compilationProgress,
-      lastSyncError: paperError(paper),
-      pdfSourceType: trackedFile?.pdfSourceType ?? null,
-      lastAffectedCommitTime: paper.lastAffectedCommitTime,
-      lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
-      updatedAt: paper.updatedAt,
-      isPublic: paper.isPublic,
-      createdAt: paper._creationTime,
-    }));
-
-    return sortPapersByTime(enrichedPapers);
+    return mobilePapers(papers);
   },
 });
 
@@ -984,7 +971,7 @@ export const toggleVersionPinned = mutation({
 const VERSION_MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 
 // Internal mutation to clean up old versions (called after version creation)
-// Keeps all pinned versions + last N non-pinned versions that are less than 90 days old
+// Keeps all pinned versions + last N non-pinned versions replaced less than 90 days ago
 export const cleanupOldVersions = internalMutation({
   args: {
     paperId: v.id("papers"),
@@ -1013,10 +1000,11 @@ export const cleanupOldVersions = internalMutation({
 
     // Delete versions that are either:
     // 1. Beyond the keepCount threshold, OR
-    // 2. Older than maxAgeMs (even if within keepCount)
+    // 2. Replaced more than maxAgeMs ago (even if within keepCount). The PDF itself
+    //    can be much older: it must stay available after a paper is rebuilt.
     const versionsToDelete = sortedNonPinned.filter((version, index) => {
       const isOverCount = index >= keepCount;
-      const isOverAge = now - version.versionCreatedAt > maxAgeMs;
+      const isOverAge = now - version._creationTime > maxAgeMs;
       return isOverCount || isOverAge;
     });
 

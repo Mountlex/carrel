@@ -8,7 +8,8 @@ export type UserRateLimitAction =
   | "refresh_repository"
   | "build_paper"
   | "refresh_all_repositories"
-  | "background_refresh";
+  | "background_refresh"
+  | "automatic_build";
 
 interface RateLimitConfig {
   windowMs: number;
@@ -144,6 +145,7 @@ const USER_LIMITS: Record<UserRateLimitAction, RateLimitConfig> = {
   build_paper: { windowMs: 60000, max: 20, lockoutMs: 60000 },             // 20/min, 1 min lockout
   refresh_all_repositories: { windowMs: 300000, max: 5, lockoutMs: 300000 }, // 5/5min, 5 min lockout
   background_refresh: { windowMs: 60000, max: 1, lockoutMs: 60000 },         // TEMP: 1/min for testing
+  automatic_build: { windowMs: 3600000, max: 30, lockoutMs: 900000 },      // 30/hour, 15 min lockout
 };
 
 export function getUserRateLimitConfig(action: UserRateLimitAction): RateLimitConfig {
@@ -169,10 +171,6 @@ export async function checkUserRateLimit(
     return { allowed: false, retryAfter: lock.lockedUntil - now };
   }
 
-  if (lock?.lockedUntil && now >= lock.lockedUntil) {
-    await ctx.db.delete(lock._id);
-  }
-
   const windowStart = now - config.windowMs;
   const attempts = await ctx.db
     .query("userRateLimitAttempts")
@@ -195,6 +193,7 @@ export async function checkUserRateLimit(
     return { allowed: false, retryAfter: config.lockoutMs };
   }
 
+  if (lock) await ctx.db.delete(lock._id);
   await ctx.db.insert("userRateLimitAttempts", {
     userId,
     action,
