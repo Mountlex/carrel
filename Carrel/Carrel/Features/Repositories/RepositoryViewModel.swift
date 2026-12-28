@@ -157,6 +157,20 @@ final class RepositoryViewModel: SubscribableViewModel {
         }
     }
 
+    /// Let the server build new PDFs of a repository by itself
+    func setAutoBuild(repositoryId: String, enabled: Bool) async -> Bool {
+        do {
+            try await ConvexService.shared.setAutoBuild(repositoryId: repositoryId, enabled: enabled)
+            if let index = repositories.firstIndex(where: { $0.id == repositoryId }) {
+                repositories[index].autoBuildEnabled = enabled
+            }
+            return true
+        } catch {
+            toastMessage = ToastMessage(text: "Couldn’t change automatic builds", type: .error)
+            return false
+        }
+    }
+
     func loadPreferences() async {
         do {
             async let preferencesRequest = ConvexService.shared.getNotificationPreferences()

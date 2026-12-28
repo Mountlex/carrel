@@ -1,6 +1,14 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// The paper being read. The request belongs to this paper: another one can be opened on top of it.
+struct OpenedPaper: Identifiable {
+    let paper: Paper
+    /// Raised every time the paper should be built without a tap, for example from a notification
+    var buildRequest = 0
+    var id: String { paper.id }
+}
+
 struct GalleryView: View {
     @Environment(AuthManager.self) private var authManager
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -8,8 +16,7 @@ struct GalleryView: View {
     @State private var paperToDelete: Paper?
     @Environment(AppNavigationCoordinator.self) private var appNavigation
     @State private var viewModel = GalleryViewModel()
-    @State private var selectedPaper: Paper?
-    @State private var selectedPaperBuildOnOpen = false
+    @State private var openedPaper: OpenedPaper?
     @State private var openingPaperId: String?
     @State private var openPaperTask: Task<Void, Never>?
     @State private var paperOpenGeneration = 0
@@ -148,8 +155,7 @@ struct GalleryView: View {
             }
             .onChange(of: authManager.userID) { _, _ in
                 cancelPaperOpening()
-                selectedPaper = nil
-                selectedPaperBuildOnOpen = false
+                openedPaper = nil
                 paperUpdateTask?.cancel()
             }
             .confirmationDialog("Delete paper?", isPresented: Binding(
@@ -161,12 +167,11 @@ struct GalleryView: View {
             } message: { paper in
                 Text("Remove \(paper.title ?? "this paper") from Carrel? Your original repository file is kept. This cannot be undone.")
             }
-            .paperReaderPresentation(item: $selectedPaper, onDismiss: {
-                selectedPaperBuildOnOpen = false
+            .paperReaderPresentation(item: $openedPaper, onDismiss: {
                 viewModel.refreshCacheState()
-            }) { paper in
+            }) { opened in
                 NavigationStack {
-                    PaperDetailView(paper: paper, buildOnOpen: selectedPaperBuildOnOpen)
+                    PaperDetailView(paper: opened.paper, buildRequest: opened.buildRequest)
                 }
             }
             .overlay(alignment: .top) {
@@ -191,7 +196,7 @@ struct GalleryView: View {
             }
             .onChange(of: appNavigation.importedPDF?.id) { _, importID in
                 // The form to add the PDF cannot appear on top of an open paper.
-                if importID != nil { selectedPaper = nil }
+                if importID != nil { openedPaper = nil }
             }
             .onAppear {
                 handlePendingPaperNavigation()
@@ -352,8 +357,7 @@ struct GalleryView: View {
             guard !Task.isCancelled, paperOpenGeneration == generation,
                   authManager.isAuthenticated, authManager.userID == accountID,
                   appNavigation.selectedTab == .papers else { return }
-            selectedPaperBuildOnOpen = buildOnOpen
-            selectedPaper = paper
+            openedPaper = OpenedPaper(paper: paper, buildRequest: buildOnOpen ? 1 : 0)
             withAnimation(reduceMotion ? nil : GlassTheme.quickMotion) {
                 openingPaperId = nil
             }
@@ -369,7 +373,8 @@ struct GalleryView: View {
             return
         }
 
-        if selectedPaper?.id == pendingPaperID {
+        if openedPaper?.id == pendingPaperID {
+            if appNavigation.pendingPaperBuildOnOpen { openedPaper?.buildRequest += 1 }
             appNavigation.consumePendingPaper(id: pendingPaperID)
             return
         }
@@ -396,9 +401,16 @@ struct GalleryView: View {
             }
 
             do {
-                let paper = try await ConvexService.shared.getPaper(id: pendingPaperID)
-                // Nothing is returned for a deleted paper, but also for an ended session.
-                let isDeleted = if paper == nil { try await ConvexService.shared.hasValidSession() } else { false }
+                var paper = try await ConvexService.shared.getPaper(id: pendingPaperID)
+                var isDeleted = false
+                if paper == nil {
+                    // Nothing is returned for a deleted paper, but also for an ended session.
+                    isDeleted = try await ConvexService.shared.hasValidSession()
+                    if !isDeleted, await authManager.refreshTokenSilently() {
+                        paper = try await ConvexService.shared.getPaper(id: pendingPaperID)
+                        isDeleted = paper == nil
+                    }
+                }
                 guard !Task.isCancelled, pendingPaperLookupGeneration == generation,
                       authManager.isAuthenticated, authManager.userID == accountID,
                       appNavigation.selectedTab == .papers,
@@ -407,8 +419,6 @@ struct GalleryView: View {
                     appNavigation.consumePendingPaper(id: pendingPaperID)
                     if isDeleted {
                         viewModel.toastMessage = ToastMessage(text: "This paper is no longer in your library", type: .info)
-                    } else {
-                        _ = await authManager.refreshTokenSilently()
                     }
                     return
                 }

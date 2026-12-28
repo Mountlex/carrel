@@ -152,6 +152,8 @@ final class ConvexService: ObservableObject {
     @discardableResult
     func setAuthToken(_ token: String?) async -> Bool {
         guard let token else { await clearAuth(); return false }
+        // Callers that renewed the session together also share the login.
+        if token == authToken, let authOperation { return await authOperation.value }
         authGeneration += 1
         let generation = authGeneration
         authToken = token
@@ -459,6 +461,13 @@ final class ConvexService: ObservableObject {
     /// Refresh a single repository
     func refreshRepository(id: String) async throws -> RefreshRepositoryResult {
         try await client.action("sync:refreshRepository", with: ["repositoryId": id])
+    }
+
+    /// Choose whether the server builds new PDFs of a repository by itself
+    func setAutoBuild(repositoryId: String, enabled: Bool) async throws {
+        let _: EmptyResult? = try await client.mutation(
+            "repositories:update", with: ["id": repositoryId, "autoBuildEnabled": enabled]
+        )
     }
 
     /// Update background refresh setting for a repository

@@ -102,6 +102,32 @@ struct LibraryTests {
         #expect(versions[1].pdfURL == nil)
     }
 
+    @Test func versionsAreNamedByTheirChangeOrOtherwiseTheirDate() throws {
+        let json = #"""
+        [{"_id":"v2","commitHash":"abcdef123","commitMessage":"Fix proof\n\nLong text","versionCreatedAt":1750000000000,"pageCount":12},
+         {"_id":"v1","commitHash":"1234567890","versionCreatedAt":1740000000000,"pageCount":1}]
+        """#
+        let versions = try JSONDecoder().decode([PaperVersion].self, from: Data(json.utf8))
+        let dates = versions.map { $0.createdAt.formatted(date: .abbreviated, time: .shortened) }
+        #expect(versions[0].title == "Fix proof")
+        #expect(versions[0].details == "\(dates[0]) · Commit abcdef1 · 12 pages")
+        #expect(versions[1].title == dates[1])
+        #expect(versions[1].details == "Commit 1234567 · 1 page")
+    }
+
+    @Test func automaticBuildsAreOffUnlessTheServerSaysOtherwise() throws {
+        #expect(!Repository.preview.autoBuildEnabled)
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(Repository.preview)) as? [String: Any])
+        for (value, expected) in [(true, true), (false, false)] {
+            fields["autoBuildEnabled"] = value
+            fields["lastSyncedAt"] = nil
+            fields["lastCommitTime"] = nil
+            let repository = try JSONDecoder().decode(Repository.self, from: JSONSerialization.data(withJSONObject: fields))
+            #expect(repository.autoBuildEnabled == expected)
+            #expect(repository.with(backgroundRefreshEnabled: false).autoBuildEnabled == expected)
+        }
+    }
+
     private func paper(
         _ id: String, title: String = "Paper", authors: [String]? = nil, repository: String? = nil,
         createdAt: Double = 1, updatedAt: Double = 1, committedAt: Double? = nil

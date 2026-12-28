@@ -118,18 +118,20 @@ private struct PaperVersionReader: View {
     let paperID: String
     let version: PaperVersion
     @State private var findRequest = 0
+    @State private var isFullScreen = false
 
     var body: some View {
         Group {
             if let url = version.pdfURL {
                 PDFReaderView(
                     paperID: paperID, url: url, revision: version.createdAt,
-                    findRequest: findRequest, isCurrentVersion: false
+                    findRequest: findRequest, isCurrentVersion: false, isFullScreen: $isFullScreen
                 )
             }
         }
         .navigationTitle(version.createdAt.formatted(date: .abbreviated, time: .shortened))
         .navigationBarTitleDisplayMode(.inline)
+        .readerFullScreen(isFullScreen)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Find in PDF", systemImage: "magnifyingglass") { findRequest += 1 }
@@ -138,16 +140,18 @@ private struct PaperVersionReader: View {
     }
 }
 
-private extension PaperVersion {
-    var title: String {
-        let firstLine = commitMessage?.split(separator: "\n").first.map(String.init)
-        return firstLine ?? "Commit \(commitHash.prefix(7))"
+extension PaperVersion {
+    private var date: String { createdAt.formatted(date: .abbreviated, time: .shortened) }
+
+    private var message: String? {
+        commitMessage?.split(whereSeparator: \.isNewline).first.map(String.init)
     }
 
+    /// What changed or, for versions saved without that information, when it was built.
+    var title: String { message ?? date }
+
     var details: String {
-        var parts = [createdAt.formatted(date: .abbreviated, time: .shortened)]
-        // Without a message, the title already names the commit.
-        if commitMessage != nil { parts.append(String(commitHash.prefix(7))) }
+        var parts = [message == nil ? nil : date, "Commit \(commitHash.prefix(7))"].compactMap(\.self)
         if let pageCount { parts.append(pageCount == 1 ? "1 page" : "\(pageCount) pages") }
         return parts.joined(separator: " · ")
     }

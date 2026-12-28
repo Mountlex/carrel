@@ -2,7 +2,7 @@ import SwiftUI
 
 @main
 struct CarrelApp: App {
-    @State private var authManager = AuthManager()
+    @State private var authManager = AuthManager.shared
     @State private var appNavigation = AppNavigationCoordinator.shared
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @AppStorage("hasCompletedOnboarding") private var hasCompletedOnboarding = false
@@ -27,6 +27,7 @@ struct CarrelApp: App {
                 HapticManager.prepare()
             }
             .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .background { Task { await BackgroundLibraryRefresh.schedule() } }
                 guard newPhase == .active else { return }
                 Task {
                     HapticManager.prepare()
@@ -34,6 +35,10 @@ struct CarrelApp: App {
                     PushNotificationManager.shared.retryRegistrationIfNeeded()
                 }
             }
+        }
+        .backgroundTask(.appRefresh(BackgroundLibraryRefresh.taskIdentifier)) {
+            await BackgroundLibraryRefresh.schedule()
+            await BackgroundLibraryRefresh.live.run()
         }
     }
 }

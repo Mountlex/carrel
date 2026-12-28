@@ -160,6 +160,17 @@ struct PushRegistrationTests {
         #expect(fixture.savedPreference == true)
     }
 
+    @Test(arguments: [("paper_updated", true), ("build_completed", false)])
+    func onlyChangesWithoutAPDFAreBuiltWhenTheirNotificationIsOpened(event: String, builds: Bool) {
+        let navigation = AppNavigationCoordinator.shared
+        defer { navigation.reset() }
+        PushRegistrationFixture().makeManager().handleNotificationResponse(
+            userInfo: ["aps": ["alert": "Text"], "data": ["event": event, "paperId": "paper"]]
+        )
+        #expect(navigation.pendingPaperID == "paper")
+        #expect(navigation.pendingPaperBuildOnOpen == builds)
+    }
+
     private func waitUntil(_ condition: () -> Bool) async throws {
         for _ in 0..<1_000 {
             if condition() { return }

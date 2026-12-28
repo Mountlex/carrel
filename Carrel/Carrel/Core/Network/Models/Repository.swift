@@ -12,6 +12,8 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
     let lastCommitTime: Date?
     let lastCommitAuthor: String?
     let backgroundRefreshEnabled: Bool?
+    /// Whether the server builds new PDFs by itself. Off unless the user turned it on.
+    var autoBuildEnabled: Bool
     /// Why the last check failed, written for the user
     let lastSyncError: String?
     // Enriched fields from backend query
@@ -24,7 +26,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         case name, gitUrl, provider, defaultBranch, syncStatus
         case lastSyncedAt, lastCommitHash, lastCommitTime, lastCommitAuthor
         case paperSyncStatus, paperCount, papersWithErrors
-        case backgroundRefreshEnabled, lastSyncError
+        case backgroundRefreshEnabled, autoBuildEnabled, lastSyncError
     }
 
     init(
@@ -39,6 +41,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         lastCommitTime: Date?,
         lastCommitAuthor: String?,
         backgroundRefreshEnabled: Bool?,
+        autoBuildEnabled: Bool = false,
         lastSyncError: String? = nil,
         paperSyncStatus: PaperSyncStatus,
         paperCount: Int,
@@ -55,6 +58,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
         self.lastCommitTime = lastCommitTime
         self.lastCommitAuthor = lastCommitAuthor
         self.backgroundRefreshEnabled = backgroundRefreshEnabled
+        self.autoBuildEnabled = autoBuildEnabled
         self.lastSyncError = lastSyncError
         self.paperSyncStatus = paperSyncStatus
         self.paperCount = paperCount
@@ -94,6 +98,7 @@ nonisolated struct Repository: Codable, Identifiable, Equatable, Hashable, Senda
             Bool.self,
             forKey: .backgroundRefreshEnabled
         )
+        autoBuildEnabled = try container.decodeIfPresent(Bool.self, forKey: .autoBuildEnabled) ?? false
         lastSyncError = try container.decodeIfPresent(String.self, forKey: .lastSyncError)
     }
 }
@@ -112,6 +117,7 @@ extension Repository {
             lastCommitTime: lastCommitTime,
             lastCommitAuthor: lastCommitAuthor,
             backgroundRefreshEnabled: backgroundRefreshEnabled,
+            autoBuildEnabled: autoBuildEnabled,
             lastSyncError: lastSyncError,
             paperSyncStatus: paperSyncStatus,
             paperCount: paperCount,

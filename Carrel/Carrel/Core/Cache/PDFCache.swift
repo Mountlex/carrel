@@ -173,6 +173,8 @@ actor PDFCache {
 
     // MARK: - Keep Offline
 
+    var hasPapersKeptOffline: Bool { !offlineVersions.isEmpty }
+
     func isKeptOffline(_ identity: PDFDownloadIdentity) -> Bool {
         offlineVersions[identity.storageKey] != nil
     }
@@ -184,23 +186,28 @@ actor PDFCache {
 
     /// Replace a kept PDF after the paper was rebuilt. The older copy stays readable until then.
     /// - Returns: whether a newer PDF was stored
-    func updateKeptOffline(_ identity: PDFDownloadIdentity, url: URL, revision: Date?) async throws -> Bool {
+    func updateKeptOffline(
+        _ identity: PDFDownloadIdentity, url: URL, revision: Date?, inBackground: Bool = false
+    ) async throws -> Bool {
         let key = identity.storageKey
         guard let kept = offlineVersions[key] else { return false }
         if isStoredOffline(kept.url), kept.url == url || kept.isAtLeastAsNew(as: revision) { return false }
         // The user may remove the paper from offline storage while the download runs.
-        try await storeOffline(identity, url: url, revision: revision, isAllowed: { self.offlineVersions[key] != nil })
+        try await storeOffline(
+            identity, url: url, revision: revision, inBackground: inBackground,
+            isAllowed: { self.offlineVersions[key] != nil }
+        )
         return true
     }
 
     private func storeOffline(
-        _ identity: PDFDownloadIdentity, url: URL, revision: Date?, isAllowed: () -> Bool
+        _ identity: PDFDownloadIdentity, url: URL, revision: Date?, inBackground: Bool = false, isAllowed: () -> Bool
     ) async throws {
         let requestGeneration = generation
         // The library can lag behind the reader. Keep the newest version known here.
         let known = downloadedVersions[identity.storageKey].flatMap { isCached(url: $0.url) ? $0 : nil }
         if known.map({ $0.url == url || !$0.isAtLeastAsNew(as: revision) }) ?? true {
-            _ = try await fetchPDF(from: url)
+            _ = try await fetchPDF(from: url, inBackground: inBackground)
             try Task.checkCancellation()
             guard requestGeneration == generation, isAllowed() else { throw CancellationError() }
             rememberDownload(for: identity, url: url, revision: revision)
@@ -319,8 +326,9 @@ actor PDFCache {
         evictIfNeeded(protecting: cacheFile)
     }
 
-    // Fetch PDF, using cache if available
-    func fetchPDF(from url: URL) async throws -> Data {
+    /// Fetch PDF, using cache if available. Background downloads have little time, so they
+    /// try once, and they respect Low Data Mode.
+    func fetchPDF(from url: URL, inBackground: Bool = false) async throws -> Data {
         let requestGeneration = generation
         try Task.checkCancellation()
         // Check cache first
@@ -329,7 +337,7 @@ actor PDFCache {
         }
 
         // Fetch from network with retry
-        let data = try await fetchWithRetry(from: url)
+        let data = try await fetchWithRetry(from: url, maxRetries: inBackground ? 1 : 3, allowsLowDataMode: !inBackground)
 
         // Validate file size
         guard data.count <= maxFileSize else {
@@ -344,12 +352,13 @@ actor PDFCache {
         return data
     }
 
-    private func fetchWithRetry(from url: URL, maxRetries: Int = 3) async throws -> Data {
+    private func fetchWithRetry(from url: URL, maxRetries: Int, allowsLowDataMode: Bool) async throws -> Data {
         var lastError: Error?
         for attempt in 0..<maxRetries {
             do {
                 var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
                 request.setValue("application/pdf", forHTTPHeaderField: "Accept")
+                request.allowsConstrainedNetworkAccess = allowsLowDataMode
                 let (bytes, response) = try await session.bytes(for: request)
                 guard let httpResponse = response as? HTTPURLResponse else {
                     throw PDFCacheError.invalidResponse

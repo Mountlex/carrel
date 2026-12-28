@@ -173,6 +173,8 @@ struct PDFReaderView: View {
     let findRequest: Int
     /// Off for earlier versions, which must not replace the paper's download or reading position.
     var isCurrentVersion = true
+    /// A tap on the page hides everything except the document. The parent hides its own bars.
+    @Binding var isFullScreen: Bool
     var onLoaded: ((URL) -> Void)?
 
     @State private var reader = PDFReaderState()
@@ -180,6 +182,9 @@ struct PDFReaderView: View {
     @State private var isShowingNavigator = false
     @State private var retryAttempt = 0
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverEnabled
+    @Environment(\.accessibilitySwitchControlEnabled) private var isSwitchControlEnabled
     @Environment(AuthManager.self) private var authManager
 
     private struct LoadRequest: Equatable {
@@ -203,16 +208,28 @@ struct PDFReaderView: View {
             }
             ZStack {
                 // Keep the same PDFView mounted, including when connectivity changes.
-                PDFViewerContainer(document: reader.document, findRequest: findRequest, controller: controller, identity: identity)
+                PDFViewerContainer(
+                    document: reader.document, findRequest: findRequest, controller: controller,
+                    identity: identity, onTap: toggleFullScreen
+                )
                     .opacity(reader.document == nil ? 0 : 1)
                     .accessibilityHidden(reader.document == nil)
                 if reader.document == nil {
                     openingStatus
                 }
             }
+            .ignoresSafeArea(edges: isFullScreen ? .bottom : [])
             .overlay(alignment: .bottomTrailing) {
-                if reader.document != nil, controller.pageCount > 1 { pageButton }
+                if reader.document != nil, controller.pageCount > 1, !isFullScreen { pageButton }
             }
+            .overlay(alignment: .bottomLeading) {
+                // Stays in full screen: a citation is most likely tapped there.
+                if reader.document != nil, let page = controller.returnPageIndex { backButton(page: page) }
+            }
+        }
+        // Without a tap on the page there would be no way to bring the controls back.
+        .onChange(of: needsVisibleControls) { _, isNeeded in
+            if isNeeded { isFullScreen = false }
         }
         .sheet(isPresented: $isShowingNavigator) { PDFNavigatorSheet(controller: controller) }
         .background(Color(uiColor: .secondarySystemBackground))
@@ -223,6 +240,31 @@ struct PDFReaderView: View {
             if let loadedURL { onLoaded?(loadedURL) }
         }
         .onDisappear { reader.cancel() }
+    }
+
+    private var needsVisibleControls: Bool { isVoiceOverEnabled || isSwitchControlEnabled }
+
+    private func toggleFullScreen() {
+        guard isFullScreen || !needsVisibleControls else { return }
+        withAnimation(reduceMotion ? nil : GlassTheme.quickMotion) { isFullScreen.toggle() }
+    }
+
+    private func backButton(page: Int) -> some View {
+        Button {
+            controller.goBack()
+        } label: {
+            Label("Page \(page + 1)", systemImage: "arrow.uturn.backward")
+                .font(.footnote.weight(.medium))
+                .monospacedDigit()
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+        }
+        .buttonStyle(.capsuleLiquidGlass)
+        .keyboardShortcut("[", modifiers: .command)
+        .padding(12)
+        .accessibilityLabel("Back to page \(page + 1)")
+        .accessibilityHint("Return to where you were reading")
+        .accessibilityIdentifier("reader_back_button")
     }
 
     private var pageButton: some View {
@@ -312,6 +354,11 @@ struct PDFReadingPosition: Codable, Equatable {
         pageBounds = page.bounds(for: view.displayBox)
     }
 
+    /// Whether the view has jumped, as opposed to settling by a few points.
+    func isElsewhere(than other: PDFReadingPosition) -> Bool {
+        pageIndex != other.pageIndex || abs(point.y - other.point.y) > 24 || abs(point.x - other.point.x) > 24
+    }
+
     func destination(in document: PDFDocument, displayBox: PDFDisplayBox) -> PDFDestination? {
         guard document.pageCount > 0,
               let page = document.page(at: min(pageIndex, document.pageCount - 1)) else { return nil }
@@ -335,17 +382,60 @@ struct PDFReadingPosition: Codable, Equatable {
     }
 }
 
+/// Keeps the text where it is on the screen when bars above the document appear or disappear.
+final class ReaderPDFView: PDFView {
+    private var topEdge: CGFloat?
+    private var layoutWidth: CGFloat = 0
+
+    override func layoutSubviews() {
+        let scrollView = Self.scrollView(in: self)
+        let offset = scrollView?.contentOffset
+        // The first page stays attached to the top edge instead.
+        let isAtStart = scrollView.map { $0.contentOffset.y <= 1 - $0.adjustedContentInset.top } ?? true
+        super.layoutSubviews()
+
+        // Measured inside the screen's own view: a sheet moves and scales everything around it.
+        guard let screen = Self.screen(of: self) else { return }
+        let newEdge = convert(bounds.origin, to: screen).y
+        defer { (topEdge, layoutWidth) = (newEdge, bounds.width) }
+        // A new width, for example after a rotation, also changes the scale. PDFKit keeps the position then.
+        guard let topEdge, layoutWidth == bounds.width, newEdge != topEdge,
+              let scrollView, let offset, document != nil, !isAtStart else { return }
+        let insets = scrollView.adjustedContentInset
+        let end = scrollView.contentSize.height + insets.bottom - scrollView.bounds.height
+        scrollView.contentOffset.y = max(min(offset.y + newEdge - topEdge, end), -insets.top)
+    }
+
+    fileprivate static func scrollView(in view: UIView) -> UIScrollView? {
+        for subview in view.subviews {
+            if let match = subview as? UIScrollView ?? scrollView(in: subview) { return match }
+        }
+        return nil
+    }
+
+    private static func screen(of view: UIView) -> UIView? {
+        var responder: UIResponder? = view
+        while let next = responder?.next {
+            if let controller = next as? UIViewController { return controller.view }
+            responder = next
+        }
+        return nil
+    }
+}
+
 struct PDFViewerContainer: UIViewRepresentable {
     let document: PDFDocument?
     let findRequest: Int
     var controller: PDFReaderController?
     /// The reading position is remembered for this paper. Nil leaves saved positions alone.
     var identity: PDFDownloadIdentity?
+    /// Called for a tap that has no meaning in the document itself
+    var onTap: (() -> Void)?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = ReaderPDFView()
         view.isFindInteractionEnabled = true
         view.autoScales = true
         view.displayMode = .singlePageContinuous
@@ -357,6 +447,7 @@ struct PDFViewerContainer: UIViewRepresentable {
     func updateUIView(_ view: PDFView, context: Context) {
         context.coordinator.controller = controller
         context.coordinator.identity = identity
+        context.coordinator.onTap = onTap
         context.coordinator.show(document, in: view)
         if document != nil, findRequest != context.coordinator.lastFindRequest {
             context.coordinator.lastFindRequest = findRequest
@@ -368,13 +459,18 @@ struct PDFViewerContainer: UIViewRepresentable {
         coordinator.savePosition()
     }
 
-    class Coordinator: NSObject {
+    class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var lastFindRequest = 0
+        var onTap: (() -> Void)?
         var controller: PDFReaderController?
         var identity: PDFDownloadIdentity?
         private let positions: PDFReadingPositionStore
         private weak var view: PDFView?
         private var isShowingDocument = false
+        private var touchStart: PDFReturnPoint?
+        private var touchHasOwnMeaning = false
+        /// A tapped link that PDFKit has not followed yet
+        private var pendingLink: (start: PDFReturnPoint, tappedAt: ContinuousClock.Instant)?
 
         init(positions: PDFReadingPositionStore = .shared) {
             self.positions = positions
@@ -384,7 +480,65 @@ struct PDFViewerContainer: UIViewRepresentable {
             self.view = view
             let center = NotificationCenter.default
             center.addObserver(self, selector: #selector(pageChanged), name: .PDFViewPageChanged, object: view)
+            center.addObserver(self, selector: #selector(historyChanged), name: .PDFViewChangedHistory, object: view)
             center.addObserver(self, selector: #selector(savePosition), name: UIApplication.willResignActiveNotification, object: nil)
+            let tap = UITapGestureRecognizer(target: self, action: #selector(tapped))
+            tap.delegate = self
+            tap.cancelsTouchesInView = false
+            view.addGestureRecognizer(tap)
+        }
+
+        // MARK: Taps
+
+        /// PDFKit only announces links inside the document after it followed them.
+        /// Note the position when the finger goes down: a tap cannot scroll, so any later difference is a jump.
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard let view else { return false }
+            pendingLink = nil
+            // This touch only stops the scrolling.
+            if let scrollView = ReaderPDFView.scrollView(in: view), scrollView.isDecelerating || scrollView.isDragging { return false }
+            touchStart = PDFReturnPoint(in: view)
+            touchHasOwnMeaning = view.currentSelection != nil || view.findInteraction.isFindNavigatorVisible
+                || view.areaOfInterest(for: touch.location(in: view)).contains(.linkArea)
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+        ) -> Bool { true }
+
+        /// Wait for a double tap, which zooms.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf other: UIGestureRecognizer
+        ) -> Bool {
+            (other as? UITapGestureRecognizer).map { $0.numberOfTapsRequired > 1 } ?? false
+        }
+
+        @objc private func tapped() {
+            guard let start = touchStart else { return }
+            touchStart = nil
+            // Also reported at the end of a long press, which selects text.
+            if view?.currentSelection != nil { return }
+            if hasMoved(from: start) {
+                controller?.didJump(from: start)
+            } else if touchHasOwnMeaning {
+                pendingLink = (start, .now)
+            } else {
+                onTap?()
+            }
+        }
+
+        @objc private func historyChanged() {
+            guard let link = pendingLink else { return }
+            pendingLink = nil
+            // Links to a website do not change the history. A later jump must not count as one of them.
+            guard .now - link.tappedAt < .seconds(1), hasMoved(from: link.start) else { return }
+            controller?.didJump(from: link.start)
+        }
+
+        private func hasMoved(from start: PDFReturnPoint) -> Bool {
+            guard let view, let position = PDFReadingPosition(in: view) else { return false }
+            return position.isElsewhere(than: start.position)
         }
 
         @objc private func pageChanged() {

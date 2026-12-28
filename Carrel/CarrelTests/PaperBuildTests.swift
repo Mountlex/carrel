@@ -72,6 +72,20 @@ struct PaperBuildTests {
         #expect(requestCount == 0)
     }
 
+    @Test func aNotificationAsksTheServerDespiteASavedBuildingState() async throws {
+        var requestCount = 0
+        let coordinator = PaperBuildCoordinator { _, _ in
+            requestCount += 1
+            return try result(#"{"updated":true}"#)
+        }
+        let reader = PaperViewModel(paper: try paper(id: "paper", buildStatus: "building"), buildCoordinator: coordinator)
+        await reader.build()
+        #expect(requestCount == 0)
+        await reader.build(asksServer: true)
+        #expect(requestCount == 1)
+        #expect(reader.buildNotice == "Paper updated")
+    }
+
     @Test func cancelledTaskDoesNotSubmitANewBuild() async {
         var requestCount = 0
         let coordinator = PaperBuildCoordinator { _, _ in

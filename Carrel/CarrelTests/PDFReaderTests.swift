@@ -256,6 +256,137 @@ struct PDFReaderTests {
         #expect(controller.pageIndex == 1)
     }
 
+    // MARK: - Going back after a jump
+
+    @Test func backReturnsToWhereEachJumpStarted() throws {
+        let view = readerView()
+        view.document = PDFDocument(data: pdfData(pageCount: 12))
+        view.layoutIfNeeded()
+        let controller = PDFReaderController()
+        controller.attach(view)
+        #expect(controller.returnPageIndex == nil)
+
+        controller.goToPage(4)
+        controller.updatePage()
+        controller.goToPage(10)
+        controller.updatePage()
+        #expect(controller.returnPageIndex == 4)
+        controller.goBack()
+        #expect(controller.pageIndex == 4)
+        #expect(controller.returnPageIndex == 0)
+        controller.goBack()
+        #expect(controller.pageIndex == 0)
+        #expect(controller.returnPageIndex == nil)
+    }
+
+    @Test func jumpingToTheVisiblePageOffersNoWayBack() throws {
+        let view = readerView()
+        view.document = PDFDocument(data: pdfData())
+        view.layoutIfNeeded()
+        let controller = PDFReaderController()
+        controller.attach(view)
+        controller.goToPage(2)
+        controller.updatePage()
+        controller.goBack()
+        controller.goToPage(controller.pageIndex)
+        #expect(controller.returnPageIndex == nil)
+    }
+
+    @Test func scrollingBackByHandForgetsTheJump() throws {
+        let view = readerView()
+        let document = try #require(PDFDocument(data: pdfData(pageCount: 12)))
+        view.document = document
+        view.layoutIfNeeded()
+        let controller = PDFReaderController()
+        controller.attach(view)
+        controller.goToPage(8)
+        controller.updatePage()
+        #expect(controller.returnPageIndex == 0)
+        view.go(to: try #require(document.page(at: 0)))
+        controller.updatePage()
+        #expect(controller.returnPageIndex == nil)
+    }
+
+    @Test func aShorterRebuildDropsPlacesThatNoLongerExist() throws {
+        let view = readerView()
+        view.document = PDFDocument(data: pdfData(pageCount: 12))
+        view.layoutIfNeeded()
+        let controller = PDFReaderController()
+        controller.attach(view)
+        for page in [9, 2] {
+            controller.goToPage(page)
+            controller.updatePage()
+        }
+        #expect(controller.returnPageIndex == 9)
+        // The reader shows the new document at the position that was being read.
+        let position = try #require(PDFReadingPosition(in: view))
+        view.document = PDFDocument(data: pdfData(pageCount: 4))
+        view.layoutIfNeeded()
+        position.restore(in: view)
+        controller.attach(view)
+        #expect(controller.returnPageIndex == 0)
+    }
+
+    @Test func textStaysInPlaceWhenTheBarsAboveItDisappear() throws {
+        let (window, screen) = try readerWindow()
+        defer { window.isHidden = true }
+        let view = ReaderPDFView(frame: CGRect(x: 0, y: 170, width: 390, height: 600))
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        screen.view.addSubview(view)
+        let document = try #require(PDFDocument(data: pdfData(pageCount: 6)))
+        view.document = document
+        view.layoutIfNeeded()
+        let page = try #require(document.page(at: 3))
+        view.go(to: page)
+        view.layoutIfNeeded()
+        let mark = CGPoint(x: 100, y: 400)
+        let height = { view.convert(view.convert(mark, from: page), to: screen.view).y }
+
+        let before = height()
+        // Like the reader, the document never reaches under the status bar.
+        view.frame = CGRect(x: 0, y: 70, width: 390, height: 700)
+        view.layoutIfNeeded()
+        #expect(abs(height() - before) < 1.5)
+        view.frame = CGRect(x: 0, y: 170, width: 390, height: 600)
+        view.layoutIfNeeded()
+        #expect(abs(height() - before) < 1.5)
+    }
+
+    @Test(arguments: [true, false]) func nothingIsShownBeyondTheEndsWhenTheBarsChangeAtOnce(isAtStart: Bool) throws {
+        let (window, screen) = try readerWindow()
+        defer { window.isHidden = true }
+        let view = ReaderPDFView(frame: CGRect(x: 0, y: 170, width: 390, height: 600))
+        view.autoScales = true
+        view.displayMode = .singlePageContinuous
+        screen.view.addSubview(view)
+        view.document = PDFDocument(data: pdfData(pageCount: 6))
+        view.layoutIfNeeded()
+        let scrollView = try #require(view.subviews.compactMap { $0 as? UIScrollView }.first)
+        let limits = {
+            let inset = scrollView.adjustedContentInset
+            return (top: -inset.top, bottom: scrollView.contentSize.height + inset.bottom - scrollView.bounds.height)
+        }
+        scrollView.contentOffset.y = isAtStart ? limits().top + 30 : limits().bottom - 5
+        // With Reduce Motion there is no animation, so this is the only layout.
+        for frame in [CGRect(x: 0, y: 70, width: 390, height: 730), CGRect(x: 0, y: 170, width: 390, height: 600)] {
+            view.frame = frame
+            view.layoutIfNeeded()
+            #expect(scrollView.contentOffset.y >= limits().top - 1)
+            #expect(scrollView.contentOffset.y <= limits().bottom + 1)
+        }
+    }
+
+    private func readerWindow() throws -> (UIWindow, UIViewController) {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        let screen = UIViewController()
+        window.rootViewController = screen
+        window.isHidden = false
+        return (window, screen)
+    }
+
     private func readerView() -> PDFView {
         let view = PDFView(frame: CGRect(x: 0, y: 0, width: 390, height: 600))
         view.autoScales = true

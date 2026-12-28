@@ -8,7 +8,8 @@ private struct PaperReaderPresentation<Item: Identifiable, PresentedContent: Vie
 
     func body(content: Content) -> some View {
         if UIDevice.current.userInterfaceIdiom == .pad {
-            content.fullScreenCover(item: $item, onDismiss: onDismiss, content: presentedContent)
+            // Unlike a sheet, an open cover keeps its state when another item replaces the first.
+            content.fullScreenCover(item: $item, onDismiss: onDismiss) { presentedContent($0).id($0.id) }
         } else {
             content.sheet(item: $item, onDismiss: onDismiss, content: presentedContent)
         }
@@ -16,6 +17,13 @@ private struct PaperReaderPresentation<Item: Identifiable, PresentedContent: Vie
 }
 
 extension View {
+    /// Hides the bars around a document while it is read in full screen.
+    func readerFullScreen(_ isFullScreen: Bool) -> some View {
+        toolbarVisibility(isFullScreen ? .hidden : .automatic, for: .navigationBar)
+            .statusBarHidden(isFullScreen)
+            .persistentSystemOverlays(isFullScreen ? .hidden : .automatic)
+    }
+
     func paperReaderPresentation<Item: Identifiable, PresentedContent: View>(
         item: Binding<Item?>,
         onDismiss: (() -> Void)? = nil,

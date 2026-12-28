@@ -230,6 +230,8 @@ private struct RepositorySettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var backgroundRefreshSelection: RepoBackgroundRefreshSelection
     @State private var isUpdatingBackground = false
+    @State private var isAutoBuildEnabled: Bool
+    @State private var isUpdatingAutoBuild = false
 
     init(
         repository: Repository,
@@ -244,6 +246,7 @@ private struct RepositorySettingsView: View {
         self._backgroundRefreshSelection = State(
             initialValue: RepoBackgroundRefreshSelection.from(mode: repository.backgroundRefreshEnabled)
         )
+        self._isAutoBuildEnabled = State(initialValue: repository.autoBuildEnabled)
     }
 
     var body: some View {
@@ -294,6 +297,21 @@ private struct RepositorySettingsView: View {
                                 }
                             }
                         }
+
+                        GlassSection(title: "Automatic Builds") {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Toggle("Build new PDFs automatically", isOn: Binding(
+                                    get: { isAutoBuildEnabled },
+                                    set: { updateAutoBuild($0) }
+                                ))
+                                .disabled(isUpdatingAutoBuild)
+                                .accessibilityIdentifier("repository_auto_build")
+
+                                Text("When a check finds changes, Carrel builds the PDF and notifies you once it is ready. Otherwise, the PDF is built when you open the notification or update the paper.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     .padding(.horizontal, 20)
                     .padding(.top, 12)
@@ -309,6 +327,18 @@ private struct RepositorySettingsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func updateAutoBuild(_ enabled: Bool) {
+        guard !isUpdatingAutoBuild, enabled != isAutoBuildEnabled else { return }
+        isAutoBuildEnabled = enabled
+        isUpdatingAutoBuild = true
+        Task {
+            if await !viewModel.setAutoBuild(repositoryId: repository.id, enabled: enabled) {
+                isAutoBuildEnabled = !enabled
+            }
+            isUpdatingAutoBuild = false
         }
     }
 

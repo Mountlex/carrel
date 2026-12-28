@@ -8,19 +8,43 @@ nonisolated struct PDFOutlineItem: Identifiable, Equatable {
     let pageIndex: Int
 }
 
+/// The place that was being read before a jump, for example to the bibliography.
+struct PDFReturnPoint {
+    let position: PDFReadingPosition
+    /// The page shown by the page button, which can differ from the page at the top edge
+    let pageIndex: Int
+
+    init?(in view: PDFView) {
+        guard let position = PDFReadingPosition(in: view), let document = view.document,
+              let page = view.currentPage else { return nil }
+        let index = document.index(for: page)
+        guard index != NSNotFound else { return nil }
+        self.position = position
+        pageIndex = index
+    }
+}
+
 /// Page and table-of-contents state of the visible PDF.
 @Observable
 @MainActor
 final class PDFReaderController {
+    private static let returnPointLimit = 20
+
     private(set) var pageIndex = 0
     private(set) var pageCount = 0
     private(set) var outline: [PDFOutlineItem] = []
+    /// Newest last. PDFKit's own history also contains the jump that restores the saved position.
+    private var returnPoints: [PDFReturnPoint] = []
+    /// The page that Back leads to, or nil when there is nothing to go back to
+    var returnPageIndex: Int? { returnPoints.last?.pageIndex }
     @ObservationIgnored private weak var view: PDFView?
     @ObservationIgnored private var destinations: [PDFDestination] = []
 
     func attach(_ view: PDFView) {
         self.view = view
         pageCount = view.document?.pageCount ?? 0
+        // A rebuilt paper can be shorter.
+        returnPoints.removeAll { $0.pageIndex >= pageCount }
         outline = []
         destinations = []
         if let root = view.document?.outlineRoot { collectOutline(root, level: 0) }
@@ -30,17 +54,40 @@ final class PDFReaderController {
     func updatePage() {
         guard let view, let document = view.document, let page = view.currentPage else { return }
         let index = document.index(for: page)
-        if index != NSNotFound, index != pageIndex { pageIndex = index }
+        guard index != NSNotFound, index != pageIndex else { return }
+        pageIndex = index
+        // The reader found the way back without the button.
+        if index == returnPageIndex { returnPoints.removeLast() }
     }
 
     func goToPage(_ index: Int) {
-        guard let view, pageCount > 0, let page = view.document?.page(at: min(max(index, 0), pageCount - 1)) else { return }
-        view.go(to: page)
+        guard pageCount > 0, let page = view?.document?.page(at: min(max(index, 0), pageCount - 1)) else { return }
+        jump { $0.go(to: page) }
     }
 
     func go(to item: PDFOutlineItem) {
         guard destinations.indices.contains(item.id) else { return }
-        view?.go(to: destinations[item.id])
+        jump { $0.go(to: destinations[item.id]) }
+    }
+
+    /// Return to where the last jump started, with the same zoom.
+    func goBack() {
+        guard let view, let last = returnPoints.popLast() else { return }
+        last.position.restore(in: view)
+        updatePage()
+    }
+
+    /// Remember where a jump started. Links in the document report theirs after PDFKit followed them.
+    func didJump(from start: PDFReturnPoint) {
+        returnPoints.append(start)
+        if returnPoints.count > Self.returnPointLimit { returnPoints.removeFirst() }
+    }
+
+    private func jump(_ move: (PDFView) -> Void) {
+        guard let view else { return }
+        let start = PDFReturnPoint(in: view)
+        move(view)
+        if let start, let end = PDFReadingPosition(in: view), end.isElsewhere(than: start.position) { didJump(from: start) }
     }
 
     private func collectOutline(_ parent: PDFOutline, level: Int) {

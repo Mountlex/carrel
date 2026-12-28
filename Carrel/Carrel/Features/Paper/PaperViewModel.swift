@@ -64,13 +64,14 @@ final class PaperViewModel: SubscribableViewModel {
         missingPaperCheck?.cancel()
     }
 
-    func build(force: Bool = false) async {
+    /// - Parameter asksServer: the saved paper may still say "building" from an earlier visit, so let the server decide
+    func build(force: Bool = false, asksServer: Bool = false) async {
         buildNotice = nil
         do {
             let outcome = try await buildCoordinator.build(
                 paperID: paper.id,
                 force: force,
-                isAlreadyBuilding: paper.buildStatus == "building"
+                isAlreadyBuilding: !asksServer && paper.buildStatus == "building"
             )
             if let message = outcome.failureMessage {
                 error = message

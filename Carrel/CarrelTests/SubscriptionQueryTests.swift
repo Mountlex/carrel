@@ -60,9 +60,11 @@ struct SubscriptionQueryTests {
         nonisolated(unsafe) let sender = source
         var values: [Int] = []
         do {
+            // The pauses matter: a subject drops what it sends before the subscription is complete,
+            // and Combine lets an error overtake a value that was not read yet.
             let publisher = source.handleEvents(receiveSubscription: { _ in
-                DispatchQueue.global().async {
-                    sender.send(1)
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { sender.send(1) }
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
                     sender.send(completion: .failure(.InternalError(msg: "WebSocket closed")))
                 }
             })
@@ -70,6 +72,18 @@ struct SubscriptionQueryTests {
             Issue.record("The live query ended without its error")
         } catch { #expect(error is ClientError) }
         #expect(values == [1])
+    }
+
+    @Test func theNewestOfSeveralQuickValuesIsNotLost() async throws {
+        let source = PassthroughSubject<Int, ClientError>()
+        nonisolated(unsafe) let sender = source
+        let publisher = source.handleEvents(receiveSubscription: { _ in
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.02) { for value in 1...20 { sender.send(value) } }
+        })
+        // Without the newest value this waits for the deadline and throws.
+        for try await value in withInitialValueDeadline(publisher.deliveredOnMain()).timeout(.seconds(5), scheduler: DispatchQueue.main).values
+        where value == 20 { return }
+        Issue.record("The newest value was lost")
     }
 
     @Test func onlyTextWrittenForTheUserIsShown() {

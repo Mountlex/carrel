@@ -204,33 +204,19 @@ final class PushNotificationManager {
     }
 
     func handleSilentNotification(userInfo: [AnyHashable: Any]) async -> Bool {
-        guard isAuthenticated else { return false }
         guard let aps = userInfo["aps"] as? [String: Any],
               aps["content-available"] as? Int == 1 else {
             return false
         }
-
-        do {
-            guard ConvexService.shared.isAuthenticated, let token = ConvexService.shared.authToken,
-                  let account = SessionToken(token)?.userID else { return false }
-            let papers = try await ConvexService.shared.refreshPapersOnce()
-            // An ended session also returns an empty list, which must not replace the saved papers.
-            if papers.isEmpty {
-                guard try await ConvexService.shared.hasValidSession() else { return false }
-            }
-            guard isAuthenticated, ConvexService.shared.authToken == token, !Task.isCancelled else { return false }
-            return try await LibraryStore.shared.save(papers, accountID: account)
-        } catch {
-            #if DEBUG
-            print("PushNotificationManager: Background refresh failed: \(error)")
-            #endif
-            return false
-        }
+        return await BackgroundLibraryRefresh.live.run(firstPaperID: Self.value("paperId", in: userInfo))
     }
 
     func handleNotificationResponse(userInfo: [AnyHashable: Any]) {
-        guard let paperID = notificationPaperID(from: userInfo) else { return }
-        AppNavigationCoordinator.shared.openPaper(id: paperID)
+        guard let paperID = Self.value("paperId", in: userInfo) else { return }
+        // The changes are not part of any PDF yet. Build it while the previous one is on screen.
+        AppNavigationCoordinator.shared.openPaper(
+            id: paperID, buildOnOpen: Self.value("event", in: userInfo) == "paper_updated"
+        )
     }
 
     private func reconcileDeviceRegistration(generation: Int) async -> Bool {
@@ -266,21 +252,7 @@ final class PushNotificationManager {
         }
     }
 
-    private func notificationPaperID(from userInfo: [AnyHashable: Any]) -> String? {
-        if let paperID = userInfo["paperId"] as? String {
-            return paperID
-        }
-
-        if let data = userInfo["data"] as? [String: Any],
-           let paperID = data["paperId"] as? String {
-            return paperID
-        }
-
-        if let data = userInfo["data"] as? [String: AnyHashable],
-           let paperID = data["paperId"] as? String {
-            return paperID
-        }
-
-        return nil
+    private static func value(_ key: String, in userInfo: [AnyHashable: Any]) -> String? {
+        userInfo[key] as? String ?? (userInfo["data"] as? [String: Any])?[key] as? String
     }
 }

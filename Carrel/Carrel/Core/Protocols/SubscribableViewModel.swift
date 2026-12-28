@@ -88,6 +88,9 @@ func withInitialValueDeadline<Value>(
                 receiveCompletion: { _ in receivedValue.send(true) }
             )
             .merge(with: deadline)
+            // The SDK drops what arrives while the app still handles earlier values. Keep the newest one:
+            // after several quick changes, nothing else would correct the outdated state on screen.
+            .buffer(size: 1, prefetch: .byRequest, whenFull: .dropOldest)
             .eraseToAnyPublisher()
     }
     .eraseToAnyPublisher()

@@ -10,11 +10,28 @@ final class AuthManager {
     private(set) var userID: String?
     private(set) var isUsingCachedSession = false
     private var accessToken: String?
-    private var refreshTask: Task<Bool, Never>?
+    private var refreshTask: Task<TokenRefresh, Never>?
     private var revocationTask: Task<Void, Never>?
     private var tokenMonitorTask: Task<Void, Never>?
     private var sessionGeneration = 0
-    private let keychain = KeychainManager.shared
+    private let keychain: KeychainManager
+    private let refreshRequest: @MainActor ([String: String]) async throws -> TokenResponse
+    private let isInBackground: @MainActor () -> Bool
+
+    /// The session of the running app, also used while it works in the background
+    static let shared = AuthManager()
+
+    init(
+        keychain: KeychainManager = .shared,
+        refreshRequest: @escaping @MainActor ([String: String]) async throws -> TokenResponse = {
+            try await AuthManager.request("api/mobile/refresh", body: $0)
+        },
+        isInBackground: @escaping @MainActor () -> Bool = { UIApplication.shared.applicationState == .background }
+    ) {
+        self.keychain = keychain
+        self.refreshRequest = refreshRequest
+        self.isInBackground = isInBackground
+    }
 
     static let siteURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "CarrelSiteURL") as? String ?? "https://carrelapp.com")!
     static let convexHTTPURL = URL(string: (Bundle.main.object(forInfoDictionaryKey: "ConvexDeploymentURL") as? String ?? "https://kindhearted-bloodhound-95.convex.cloud")
@@ -87,30 +104,74 @@ final class AuthManager {
         }
     }
 
+    /// Whether an action sent now runs as this account. False while a renewed session is still being set up.
+    var canReachServer: Bool {
+        guard isAuthenticated, !isUsingCachedSession, let accessToken, let claims = SessionToken(accessToken),
+              claims.expiresAt > Date() else { return false }
+        return NetworkMonitor.shared.isConnected && ConvexService.shared.isAuthenticated
+    }
+
+    /// Signs out if the server rejects the session. That deletes the papers on this device, so it must not happen
+    /// while nobody is looking. In the background it waits for the refresh when Carrel becomes active.
     func refreshTokenSilently() async -> Bool {
+        let generation = sessionGeneration
+        switch await refreshToken() {
+        case .renewed(let token):
+            return (try? await connect(with: token, generation: generation)) != nil
+        case .rejected:
+            if generation == sessionGeneration, !isInBackground() { await logout(revokeRemoteSession: false) }
+            return false
+        case .failed:
+            return false
+        }
+    }
+
+    private enum TokenRefresh { case renewed(String), rejected, failed }
+
+    /// Only renews and saves the tokens. Callers share one request, because every refresh token can be used only once.
+    private func refreshToken() async -> TokenRefresh {
         if let refreshTask { return await refreshTask.value }
         let generation = sessionGeneration
-        let task = Task { [weak self] in
-            guard let self else { return false }
+        let task = Task { [weak self] () -> TokenRefresh in
+            guard let self else { return .failed }
             do {
-                guard let body = try await keychain.prepareRefreshRequest() else { return false }
+                guard let body = try await keychain.prepareRefreshRequest() else { return .failed }
                 try Task.checkCancellation()
-                guard generation == sessionGeneration else { return false }
-                let response: TokenResponse = try await Self.request("api/mobile/refresh", body: body)
-                try await apply(response, generation: generation)
-                return true
-            } catch let error as SessionError {
-                if error == .expired, generation == sessionGeneration {
-                    await logout(revokeRemoteSession: false)
-                }
-                return false
-            } catch { return false }
+                guard generation == sessionGeneration else { return .failed }
+                return .renewed(try await save(refreshRequest(body), generation: generation))
+            } catch SessionError.expired {
+                return .rejected
+            } catch { return .failed }
         }
         refreshTask = task
         let result = await task.value
         if generation == sessionGeneration { refreshTask = nil }
         return result
     }
+
+    // MARK: - Background work
+
+    struct BackgroundSession {
+        let accountID: String
+        let token: String
+        let generation: Int
+    }
+
+    /// The saved session, renewed if necessary. The rest of the app stays as it is, including the live connection,
+    /// which can take a long time to return. A rejected session is only reported.
+    func backgroundSession() async -> BackgroundSession? {
+        let generation = sessionGeneration
+        guard !isLoading, var token = await keychain.loadConvexAuthToken(), var claims = SessionToken(token) else { return nil }
+        if claims.expiresAt.timeIntervalSinceNow < 60 {
+            guard case .renewed(let renewed) = await refreshToken(), let renewedClaims = SessionToken(renewed) else { return nil }
+            (token, claims) = (renewed, renewedClaims)
+        }
+        guard generation == sessionGeneration else { return nil }
+        return BackgroundSession(accountID: claims.userID, token: token, generation: generation)
+    }
+
+    /// False once the account has signed out.
+    func isCurrent(_ session: BackgroundSession) -> Bool { session.generation == sessionGeneration }
 
     func completeSignIn(callback: URL, request: MobileSignInRequest) async throws {
         guard !isLoading else { throw SessionError.busy }
@@ -122,20 +183,25 @@ final class AuthManager {
             "code": code, "codeVerifier": request.verifier,
             "deviceId": UIDevice.current.identifierForVendor?.uuidString ?? "ios"
         ])
-        try await apply(response, generation: generation)
+        try await connect(with: save(response, generation: generation), generation: generation)
     }
 
-    private func apply(_ response: TokenResponse, generation: Int) async throws {
+    /// - Returns: the new access token
+    private func save(_ response: TokenResponse, generation: Int) async throws -> String {
         try Task.checkCancellation()
         guard generation == sessionGeneration else { throw CancellationError() }
         guard let claims = SessionToken(response.accessToken), claims.expiresAt > Date() else { throw SessionError.connection }
         try await keychain.saveSession(accessToken: response.accessToken, refreshToken: response.refreshToken)
-        try Task.checkCancellation()
         guard generation == sessionGeneration else { throw CancellationError() }
-        let authenticated = await ConvexService.shared.setAuthToken(response.accessToken)
-        try Task.checkCancellation()
+        return response.accessToken
+    }
+
+    /// Continue the app's session with a new access token.
+    private func connect(with token: String, generation: Int) async throws {
+        guard generation == sessionGeneration, let claims = SessionToken(token) else { throw CancellationError() }
+        let authenticated = await ConvexService.shared.setAuthToken(token)
         guard generation == sessionGeneration else { throw CancellationError() }
-        accessToken = response.accessToken
+        accessToken = token
         userID = claims.userID
         isAuthenticated = true
         isUsingCachedSession = !authenticated
@@ -223,7 +289,7 @@ nonisolated struct SessionToken {
     private struct Claims: Decodable { let sub: String; let exp: Double }
 }
 
-nonisolated private struct TokenResponse: Decodable {
+nonisolated struct TokenResponse: Decodable, Sendable {
     let accessToken: String
     let refreshToken: String?
 }

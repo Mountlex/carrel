@@ -32,7 +32,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void
     ) {
         Task { @MainActor in
-            let didUpdate = await PushNotificationManager.shared.handleSilentNotification(userInfo: userInfo)
+            // While Carrel is open, the library receives every change itself.
+            let didUpdate = application.applicationState == .active
+                ? false : await PushNotificationManager.shared.handleSilentNotification(userInfo: userInfo)
             completionHandler(didUpdate ? .newData : .noData)
         }
     }

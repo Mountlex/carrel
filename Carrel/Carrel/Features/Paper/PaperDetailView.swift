@@ -18,17 +18,24 @@ struct PaperDetailView: View {
     @State private var isPaperCached = false
     @State private var displayedPDFURL: URL?
     @State private var subscriptionRetry = 0
-    @State private var hasStartedInitialBuild = false
+    @State private var handledBuildRequest = 0
+    @State private var isFullScreen = false
     @ObservedObject private var convexService = ConvexService.shared
-    private let buildOnOpen: Bool
+    private let buildRequest: Int
     @Environment(AuthManager.self) private var authManager
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    init(paper: Paper, buildOnOpen: Bool = false) {
+    /// - Parameter buildRequest: a number that rises whenever the PDF should be built without a tap
+    init(paper: Paper, buildRequest: Int = 0) {
         _viewModel = State(initialValue: PaperViewModel(paper: paper))
-        self.buildOnOpen = buildOnOpen
+        self.buildRequest = buildRequest
+    }
+
+    private struct BuildTrigger: Equatable {
+        let request: Int
+        let canReachServer: Bool
     }
 
     private struct SubscriptionRequest: Equatable {
@@ -90,7 +97,7 @@ struct PaperDetailView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if viewModel.subscriptionState.needsRecovery {
+            if viewModel.subscriptionState.needsRecovery, !isFullScreen {
                 ConnectionStatusView(state: viewModel.subscriptionState, hasContent: true) {
                     subscriptionRetry += 1
                 }
@@ -100,10 +107,11 @@ struct PaperDetailView: View {
                 .frame(maxHeight: .infinity)
 
             // Info panel with glass effect
-            infoPanel
+            if !isFullScreen { infoPanel }
         }
         .navigationTitle(viewModel.paper.title ?? "Paper")
         .navigationBarTitleDisplayMode(.inline)
+        .readerFullScreen(isFullScreen)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Done") {
@@ -295,10 +303,11 @@ struct PaperDetailView: View {
             showingShareSheet = false
             showingPublicConfirmation = false
         }
-        .task {
-            guard buildOnOpen, viewModel.paper.canBuild, !hasStartedInitialBuild, !Task.isCancelled else { return }
-            hasStartedInitialBuild = true
-            await viewModel.build()
+        // A notification can open Carrel before it is connected again. The request waits for that.
+        .onChange(of: BuildTrigger(request: buildRequest, canReachServer: authManager.canReachServer), initial: true) { _, trigger in
+            guard trigger.canReachServer, trigger.request > handledBuildRequest, viewModel.paper.canBuild else { return }
+            handledBuildRequest = trigger.request
+            Task { await viewModel.build(asksServer: true) }
         }
         .task(id: viewModel.paper.pdfUrl) {
             await refreshPaperCacheState()
@@ -318,6 +327,7 @@ struct PaperDetailView: View {
                 url: url,
                 revision: viewModel.paper.updatedAt,
                 findRequest: findRequest,
+                isFullScreen: $isFullScreen,
                 onLoaded: { loadedURL in
                     displayedPDFURL = loadedURL
                     isPaperCached = loadedURL.absoluteString == viewModel.paper.pdfUrl
@@ -382,11 +392,24 @@ struct PaperDetailView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } else {
-                    // Use the rich status indicator for detail view
-                    PaperStatusIndicator(
-                        paper: viewModel.paper,
-                        showsDownloadedIndicator: viewModel.paper.status == .synced && isPaperCached
-                    )
+                    VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 4) {
+                        // Use the rich status indicator for detail view
+                        PaperStatusIndicator(
+                            paper: viewModel.paper,
+                            showsDownloadedIndicator: viewModel.paper.status == .synced && isPaperCached
+                        )
+                        if viewModel.paper.status == .pending, viewModel.paper.canBuild {
+                            Button("Update PDF") {
+                                HapticManager.impact(.light)
+                                Task { await viewModel.build() }
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(GlassTheme.accent)
+                            .frame(minHeight: 44)
+                            .accessibilityHint("Builds the PDF from the latest changes")
+                            .accessibilityIdentifier("reader_update_button")
+                        }
+                    }
                 }
             }
 
