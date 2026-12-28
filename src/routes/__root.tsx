@@ -14,6 +14,7 @@ import {
   clearLinkReturnTo,
 } from "../hooks/useUser";
 import { useTheme } from "../hooks/useTheme";
+import { isPublicRoute } from "../lib/publicRoutes";
 import { EmailPasswordForm } from "../components/auth/EmailPasswordForm";
 import { ErrorBoundary } from "../components/ErrorBoundary";
 import { GitHubIcon, GitLabIcon, UserIcon, SignOutIcon, SunIcon, MoonIcon, SystemIcon } from "../components/icons";
@@ -48,13 +49,14 @@ function RootComponent() {
   const isRepositoriesRoute = routerState.location.pathname === "/repositories";
   const isReconnectGitLabRoute = routerState.location.pathname === "/reconnect/gitlab";
   const isMobileAuthRoute = routerState.location.pathname === "/mobile-auth";
+  const isPublic = isPublicRoute(routerState.location.pathname);
   const linkProviderToAccount = useMutation(api.users.linkProviderToAccount);
   const [isLinking, setIsLinking] = useState(() => isLinkInProgress());
   const [linkError, setLinkError] = useState<string | null>(null);
   const [showRecovery, setShowRecovery] = useState(false);
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const hasPendingLink = isLinkInProgress() || Boolean(checkPendingLink());
-  const shouldShowLinking = isLinking && !isReconnectGitLabRoute && !isMobileAuthRoute;
+  const shouldShowLinking = isLinking && !isReconnectGitLabRoute && !isMobileAuthRoute && !isPublic;
 
   // Detect link completion after OAuth redirect
   useEffect(() => {
@@ -305,7 +307,7 @@ function RootComponent() {
               <p className="mt-4 text-sm text-gray-600 dark:text-gray-400">Linking accounts...</p>
               <p className="mt-2 text-xs text-gray-500 dark:text-gray-500">This should only take a few seconds. If a popup opened, please complete sign-in there.</p>
             </div>
-          ) : isLoading ? (
+          ) : isLoading && !isPublic ? (
             isGalleryRoute ? (
               <GalleryLoading />
             ) : isRepositoriesRoute ? (
@@ -315,7 +317,7 @@ function RootComponent() {
                 <div className="h-8 w-8 animate-spin rounded-full border-2 border-gray-200 border-t-primary-500 dark:border-gray-700 dark:border-t-primary-400" />
               </div>
             )
-          ) : isAuthenticated || isReconnectGitLabRoute || isMobileAuthRoute ? (
+          ) : isAuthenticated || isPublic || isReconnectGitLabRoute || isMobileAuthRoute ? (
             <ErrorBoundary>
               <Outlet />
             </ErrorBoundary>

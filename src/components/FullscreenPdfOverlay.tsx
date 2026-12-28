@@ -87,11 +87,11 @@ export function FullscreenPdfOverlay({ url, title, onClose }: FullscreenPdfOverl
       aria-label={`Fullscreen PDF viewer: ${title || "PDF"}`}
       className="fixed inset-0 z-[200] bg-black"
     >
+      {/* No sandbox: Chrome blocks its PDF viewer in sandboxed iframes. uploadPdf only accepts PDFs. */}
       <iframe
         src={url}
         className="h-full w-full"
         title={title || "PDF viewer"}
-        sandbox="allow-same-origin allow-scripts"
         tabIndex={-1}
       />
 

@@ -204,14 +204,16 @@ function GalleryPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repositories]);
 
-  // Papers are already filtered and sorted on the backend via listPaginated args
-  const filteredPapers = papers;
+  // Papers are already filtered and sorted on the backend via listPaginated args,
+  // so an empty list only means an empty library when no search is active
+  const activeSearch = debouncedSearchQuery.trim();
+  const isLibraryEmpty = papers.length === 0 && !activeSearch;
 
   // Screen reader announcement for search results
   const searchResultsMessage = useMemo(() => {
-    if (!debouncedSearchQuery.trim()) return "";
-    return `${filteredPapers.length} paper${filteredPapers.length === 1 ? "" : "s"} found`;
-  }, [debouncedSearchQuery, filteredPapers.length]);
+    if (!activeSearch) return "";
+    return `${papers.length} paper${papers.length === 1 ? "" : "s"} found`;
+  }, [activeSearch, papers.length]);
 
 
   // Handle file drop
@@ -538,7 +540,7 @@ function GalleryPage() {
             {/* Refresh All */}
             <button
               onClick={handleRefreshAll}
-              disabled={isRefreshing || isSyncing || !repositories || repositories.length === 0 || papers.length === 0}
+              disabled={isRefreshing || isSyncing || !repositories || repositories.length === 0 || isLibraryEmpty}
               className="relative hidden items-center justify-center gap-2 overflow-hidden whitespace-nowrap rounded-md bg-primary-600 p-2 text-white hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:opacity-50 dark:bg-primary-600 dark:hover:bg-primary-700 md:inline-flex md:min-w-[135px] md:px-4 md:py-2"
               title="Refresh PDFs for all papers that are not up to date"
               aria-label={isRefreshing ? "Refreshing papers" : "Refresh all outdated papers"}
@@ -655,7 +657,7 @@ function GalleryPage() {
               </button>
               <button
                 onClick={handleRefreshAll}
-                disabled={isRefreshing || isSyncing || !repositories || repositories.length === 0 || papers.length === 0}
+                disabled={isRefreshing || isSyncing || !repositories || repositories.length === 0 || isLibraryEmpty}
                 className="inline-flex items-center justify-center gap-2 rounded-md bg-primary-600 px-3 py-2 text-sm text-white hover:bg-primary-700 focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:opacity-50 dark:bg-primary-600 dark:hover:bg-primary-700"
               >
                 {isRefreshing ? "Refreshing" : "Refresh Papers"}
@@ -678,7 +680,7 @@ function GalleryPage() {
       <DropZone onDrop={handleFileDrop} onReject={handleFileReject} className="min-h-[200px]">
       {isPapersLoading ? (
         <PaperCardSkeletonGrid count={8} />
-      ) : papers.length === 0 ? (
+      ) : isLibraryEmpty ? (
         <div className="flex flex-col items-center justify-center rounded-lg border-2 border-dashed border-gray-200 p-12 dark:border-gray-700 text-center dark:border-gray-700">
           <div className="mb-4 rounded-full bg-gray-100 p-4 dark:bg-gray-800">
             <svg
@@ -720,7 +722,7 @@ function GalleryPage() {
             </Link>
           </div>
         </div>
-      ) : filteredPapers.length === 0 ? (
+      ) : papers.length === 0 ? (
         /* Empty search/filter state */
         <div className="flex flex-col items-center justify-center rounded-lg border-2 border-dashed border-gray-200 p-12 dark:border-gray-700 text-center dark:border-gray-700">
           <div className="mb-4 rounded-full bg-gray-100 p-4 dark:bg-gray-800">
@@ -742,7 +744,7 @@ function GalleryPage() {
             No matching papers
           </h3>
           <p className="mb-4 text-sm text-gray-500 dark:text-gray-400">
-            No papers found matching "{searchQuery}"
+            No papers found matching "{activeSearch}"
           </p>
           <button
             onClick={clearFilters}
@@ -756,7 +758,7 @@ function GalleryPage() {
         </div>
       ) : (
         <div className="grid gap-8 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-          {filteredPapers.map((paper) => (
+          {papers.map((paper) => (
             <PaperCard
               key={paper._id}
               paper={paper}

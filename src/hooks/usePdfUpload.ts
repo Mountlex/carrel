@@ -70,7 +70,7 @@ export function usePdfUpload(userId: Id<"users"> | undefined, options: UsePdfUpl
         // Upload the file
         const response = await fetch(uploadUrl, {
           method: "POST",
-          headers: { "Content-Type": file.type },
+          headers: { "Content-Type": "application/pdf" },
           body: file,
         });
 

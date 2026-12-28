@@ -839,6 +839,12 @@ export const uploadPdf = mutation({
     // Validate title length
     validateTitleOrThrow(args.title);
 
+    // The file is shown in an unsandboxed iframe, so it must be served as a PDF
+    const storedFile = await ctx.db.system.get(args.pdfStorageId);
+    if (storedFile?.contentType !== "application/pdf") {
+      throw new Error("Only PDF files can be uploaded");
+    }
+
     const paperId = await ctx.db.insert("papers", {
       userId: args.userId,
       title: args.title,

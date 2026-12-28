@@ -64,11 +64,11 @@ export const PdfViewer = forwardRef<PdfViewerRef, PdfViewerProps>(
 
     return (
       <div ref={containerRef} className="relative h-full w-full bg-gray-900">
+        {/* No sandbox: Chrome blocks its PDF viewer in sandboxed iframes. uploadPdf only accepts PDFs. */}
         <iframe
           src={url}
           className="h-full w-full"
           title={title || "PDF viewer"}
-          sandbox="allow-same-origin allow-scripts"
         />
 
         {/* Fullscreen toggle button */}
