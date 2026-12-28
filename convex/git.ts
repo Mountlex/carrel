@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { action, internalAction, internalMutation, internalQuery } from "./_generated/server";
 import type { ActionCtx } from "./_generated/server";
 import { internal } from "./_generated/api";
@@ -14,6 +14,7 @@ import {
   GitLabProvider,
 } from "./lib/providers";
 import { isGitLabApiError } from "./lib/providers/types";
+import { summarizeRepositoryError } from "./lib/syncErrors";
 
 // Token refresh buffer: refresh 5 minutes before expiry to avoid race conditions
 const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -396,6 +397,17 @@ export const fetchFileContent = action({
   },
 });
 
+// Production hides the text of ordinary errors from clients, so failures the
+// user can act on are rethrown with a safe summary.
+async function withUserFacingErrors<T>(request: () => Promise<T>): Promise<T> {
+  try {
+    return await request();
+  } catch (error) {
+    console.error("Repository request failed:", error);
+    throw new ConvexError(summarizeRepositoryError(error));
+  }
+}
+
 // List files in a repository (for browsing when adding repo)
 export const listRepositoryFiles = action({
   args: {
@@ -408,18 +420,20 @@ export const listRepositoryFiles = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
-    // Get all self-hosted GitLab instances to check if URL matches any
-    const selfHostedInstances = await getAllSelfHostedGitLabInstances(ctx);
-    const branch = args.branch || "main";
+    return withUserFacingErrors(async () => {
+      // Get all self-hosted GitLab instances to check if URL matches any
+      const selfHostedInstances = await getAllSelfHostedGitLabInstances(ctx);
+      const branch = args.branch || "main";
 
-    const { provider, owner, repo } = await getProvider(
-      ctx,
-      args.gitUrl,
-      selfHostedInstances,
-      createTokenGetters()
-    );
+      const { provider, owner, repo } = await getProvider(
+        ctx,
+        args.gitUrl,
+        selfHostedInstances,
+        createTokenGetters()
+      );
 
-    return provider.listFiles(owner, repo, branch, args.path);
+      return provider.listFiles(owner, repo, branch, args.path);
+    });
   },
 });
 
@@ -664,48 +678,50 @@ export const listUserRepos = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
-    const token = await getGitHubToken(ctx);
-    if (!token) {
-      throw new Error("Not authenticated with GitHub");
-    }
+    return withUserFacingErrors(async () => {
+      const token = await getGitHubToken(ctx);
+      if (!token) {
+        throw new Error("Not authenticated with GitHub");
+      }
 
-    const headers: Record<string, string> = {
-      Accept: "application/vnd.github.v3+json",
-      "User-Agent": "Carrel",
-      Authorization: `Bearer ${token}`,
-    };
+      const headers: Record<string, string> = {
+        Accept: "application/vnd.github.v3+json",
+        "User-Agent": "Carrel",
+        Authorization: `Bearer ${token}`,
+      };
 
-    // Fetch user's repos (includes private repos they have access to)
-    const response = await fetchWithTimeout(
-      "https://api.github.com/user/repos?sort=updated&per_page=100",
-      { headers }
-    );
+      // Fetch user's repos (includes private repos they have access to)
+      const response = await fetchWithTimeout(
+        "https://api.github.com/user/repos?sort=updated&per_page=100",
+        { headers }
+      );
 
-    if (!response.ok) {
-      throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
-    }
+      if (!response.ok) {
+        throw new Error(`GitHub API error: ${response.status} ${response.statusText}`);
+      }
 
-    const data = await response.json();
+      const data = await response.json();
 
-    return data.map((repo: {
-      name: string;
-      full_name: string;
-      html_url: string;
-      description: string | null;
-      private: boolean;
-      default_branch: string;
-      updated_at: string;
-      owner: { avatar_url: string };
-    }) => ({
-      name: repo.name,
-      fullName: repo.full_name,
-      url: repo.html_url,
-      description: repo.description,
-      isPrivate: repo.private,
-      defaultBranch: repo.default_branch,
-      updatedAt: repo.updated_at,
-      ownerAvatar: repo.owner.avatar_url,
-    }));
+      return data.map((repo: {
+        name: string;
+        full_name: string;
+        html_url: string;
+        description: string | null;
+        private: boolean;
+        default_branch: string;
+        updated_at: string;
+        owner: { avatar_url: string };
+      }) => ({
+        name: repo.name,
+        fullName: repo.full_name,
+        url: repo.html_url,
+        description: repo.description,
+        isPrivate: repo.private,
+        defaultBranch: repo.default_branch,
+        updatedAt: repo.updated_at,
+        ownerAvatar: repo.owner.avatar_url,
+      }));
+    });
   },
 });
 
@@ -717,54 +733,55 @@ export const listUserGitLabRepos = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
+    return withUserFacingErrors(async () => {
+      const token = await getGitLabToken(ctx);
+      if (!token) {
+        throw new Error("Not authenticated with GitLab");
+      }
 
-    const token = await getGitLabToken(ctx);
-    if (!token) {
-      throw new Error("Not authenticated with GitLab");
-    }
-
-    const url = "https://gitlab.com/api/v4/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true";
-    const primaryHeaders: Record<string, string> = {
-      "User-Agent": "Carrel",
-      Authorization: `Bearer ${token}`,
-    };
-
-    let response = await fetchWithTimeout(url, { headers: primaryHeaders });
-    if (!response.ok && (response.status === 401 || response.status === 403)) {
-      const fallbackHeaders: Record<string, string> = {
+      const url = "https://gitlab.com/api/v4/projects?membership=true&order_by=last_activity_at&per_page=100&simple=true";
+      const primaryHeaders: Record<string, string> = {
         "User-Agent": "Carrel",
-        "PRIVATE-TOKEN": token,
+        Authorization: `Bearer ${token}`,
       };
-      response = await fetchWithTimeout(url, { headers: fallbackHeaders });
-    }
 
-    if (!response.ok) {
-      const errorText = await response.text();
-      const detail = errorText ? ` - ${errorText.slice(0, 200)}` : "";
-      throw new Error(`GitLab API error: ${response.status} ${response.statusText}${detail}`);
-    }
+      let response = await fetchWithTimeout(url, { headers: primaryHeaders });
+      if (!response.ok && (response.status === 401 || response.status === 403)) {
+        const fallbackHeaders: Record<string, string> = {
+          "User-Agent": "Carrel",
+          "PRIVATE-TOKEN": token,
+        };
+        response = await fetchWithTimeout(url, { headers: fallbackHeaders });
+      }
 
-    const data = await response.json();
+      if (!response.ok) {
+        const errorText = await response.text();
+        const detail = errorText ? ` - ${errorText.slice(0, 200)}` : "";
+        throw new Error(`GitLab API error: ${response.status} ${response.statusText}${detail}`);
+      }
 
-    return data.map((repo: {
-      name: string;
-      path_with_namespace: string;
-      web_url: string;
-      description: string | null;
-      visibility: string;
-      default_branch: string | null;
-      last_activity_at: string;
-      avatar_url?: string | null;
-    }) => ({
-      name: repo.name,
-      fullName: repo.path_with_namespace,
-      url: repo.web_url,
-      description: repo.description,
-      isPrivate: repo.visibility !== "public",
-      defaultBranch: repo.default_branch || "main",
-      updatedAt: repo.last_activity_at,
-      ownerAvatar: repo.avatar_url || "",
-    }));
+      const data = await response.json();
+
+      return data.map((repo: {
+        name: string;
+        path_with_namespace: string;
+        web_url: string;
+        description: string | null;
+        visibility: string;
+        default_branch: string | null;
+        last_activity_at: string;
+        avatar_url?: string | null;
+      }) => ({
+        name: repo.name,
+        fullName: repo.path_with_namespace,
+        url: repo.web_url,
+        description: repo.description,
+        isPrivate: repo.visibility !== "public",
+        defaultBranch: repo.default_branch || "main",
+        updatedAt: repo.last_activity_at,
+        ownerAvatar: repo.avatar_url || "",
+      }));
+    });
   },
 });
 
@@ -776,22 +793,24 @@ export const fetchRepoInfo = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
-    // Get all self-hosted GitLab instances to check if URL matches any
-    const selfHostedInstances = await getAllSelfHostedGitLabInstances(ctx);
+    return withUserFacingErrors(async () => {
+      // Get all self-hosted GitLab instances to check if URL matches any
+      const selfHostedInstances = await getAllSelfHostedGitLabInstances(ctx);
 
-    const { provider, owner, repo } = await getProvider(
-      ctx,
-      args.gitUrl,
-      selfHostedInstances,
-      createTokenGetters()
-    );
+      const { provider, owner, repo } = await getProvider(
+        ctx,
+        args.gitUrl,
+        selfHostedInstances,
+        createTokenGetters()
+      );
 
-    const info = await provider.fetchRepositoryInfo(owner, repo);
-    return {
-      name: info.name,
-      defaultBranch: info.defaultBranch,
-      isPrivate: info.isPrivate,
-    };
+      const info = await provider.fetchRepositoryInfo(owner, repo);
+      return {
+        name: info.name,
+        defaultBranch: info.defaultBranch,
+        isPrivate: info.isPrivate,
+      };
+    });
   },
 });
 

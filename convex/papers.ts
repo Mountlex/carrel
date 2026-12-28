@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { mutation, query, internalMutation, internalQuery } from "./_generated/server";
 import { auth } from "./auth";
@@ -90,6 +90,7 @@ export const listMine = query({
       isPublic: paper.isPublic,
       shareSlug: paper.shareSlug,
       repositoryId: repository?._id ?? null,
+      repositoryName: repository?.name ?? null,
       trackedFileId: trackedFile?._id ?? null,
       lastAffectedCommitTime: paper.lastAffectedCommitTime,
       lastAffectedCommitAuthor: paper.lastAffectedCommitAuthor,
@@ -414,60 +415,6 @@ export const togglePublicForMobile = internalMutation({
   },
 });
 
-// Get public papers (for gallery) with pagination
-export const listPublic = query({
-  args: { paginationOpts: paginationOptsValidator },
-  handler: async (ctx, args) => {
-    const paginatedResult = await ctx.db
-      .query("papers")
-      .withIndex("by_public", (q) => q.eq("isPublic", true))
-      .order("desc")
-      .paginate(args.paginationOpts);
-
-    const papers = paginatedResult.page;
-
-    // Batch fetch all storage URLs upfront to avoid N+1 queries
-    const thumbnailIds = papers
-      .filter((p) => p.thumbnailFileId)
-      .map((p) => p.thumbnailFileId!);
-    const pdfIds = papers
-      .filter((p) => p.pdfFileId)
-      .map((p) => p.pdfFileId!);
-
-    const [thumbnailUrls, pdfUrls] = await Promise.all([
-      Promise.all(thumbnailIds.map((id) => ctx.storage.getUrl(id))),
-      Promise.all(pdfIds.map((id) => ctx.storage.getUrl(id))),
-    ]);
-
-    const thumbnailUrlMap = new Map(
-      thumbnailIds.map((id, i) => [id, thumbnailUrls[i]])
-    );
-    const pdfUrlMap = new Map(pdfIds.map((id, i) => [id, pdfUrls[i]]));
-
-    // Now enrich synchronously - no await needed inside the map
-    const enrichedPapers = papers.map((paper) => ({
-      _id: paper._id,
-      _creationTime: paper._creationTime,
-      title: paper.title,
-      authors: paper.authors,
-      thumbnailUrl: paper.thumbnailFileId
-        ? thumbnailUrlMap.get(paper.thumbnailFileId) ?? null
-        : null,
-      pdfUrl: paper.pdfFileId
-        ? pdfUrlMap.get(paper.pdfFileId) ?? null
-        : null,
-      isPublic: paper.isPublic,
-      lastAffectedCommitTime: paper.lastAffectedCommitTime,
-      updatedAt: paper.updatedAt,
-    }));
-
-    return {
-      ...paginatedResult,
-      page: enrichedPapers,
-    };
-  },
-});
-
 // Get a single paper by ID
 export const get = query({
   args: { id: v.id("papers") },
@@ -565,7 +512,8 @@ export const update = mutation({
 
 // Toggle public/private and generate share slug
 export const togglePublic = mutation({
-  args: { id: v.id("papers") },
+  // Without isPublic, the current state is flipped. Clients whose copy may be outdated send the state they want.
+  args: { id: v.id("papers"), isPublic: v.optional(v.boolean()) },
   handler: async (ctx, args) => {
     const authenticatedUserId = await auth.getUserId(ctx);
     if (!authenticatedUserId) throw new Error("Unauthorized");
@@ -575,7 +523,7 @@ export const togglePublic = mutation({
     if (!result.hasAccess) throw new Error("Unauthorized");
 
     const { paper } = result;
-    const isPublic = !paper.isPublic;
+    const isPublic = args.isPublic ?? !paper.isPublic;
     const shareSlug = isPublic && !paper.shareSlug ? generateSlug(paper.title) : paper.shareSlug;
 
     await ctx.db.patch(args.id, {
@@ -654,7 +602,7 @@ export const addTrackedFile = mutation({
     // Validate file path (prevents path traversal attacks)
     const filePathValidation = validateFilePath(args.filePath);
     if (!filePathValidation.valid) {
-      throw new Error(filePathValidation.error);
+      throw new ConvexError(filePathValidation.error);
     }
 
     const normalizedPath = filePathValidation.normalized;
@@ -842,7 +790,7 @@ export const uploadPdf = mutation({
     // The file is shown in an unsandboxed iframe, so it must be served as a PDF
     const storedFile = await ctx.db.system.get(args.pdfStorageId);
     if (storedFile?.contentType !== "application/pdf") {
-      throw new Error("Only PDF files can be uploaded");
+      throw new ConvexError("Only PDF files can be uploaded");
     }
 
     const paperId = await ctx.db.insert("papers", {
@@ -1012,6 +960,7 @@ export const deleteOldVersions = mutation({
 export const toggleVersionPinned = mutation({
   args: {
     versionId: v.id("paperVersions"),
+    pinned: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const authenticatedUserId = await auth.getUserId(ctx);
@@ -1024,8 +973,7 @@ export const toggleVersionPinned = mutation({
     if (!result) throw new Error("Paper not found");
     if (!result.hasAccess) throw new Error("Unauthorized");
 
-    // Toggle pinned status
-    const newPinned = !version.pinned;
+    const newPinned = args.pinned ?? !version.pinned;
     await ctx.db.patch(args.versionId, { pinned: newPinned });
 
     return { pinned: newPinned };

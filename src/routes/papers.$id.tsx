@@ -10,6 +10,7 @@ import { StatusBadge, BuildProgress, CompilationLog, PaperDetailSkeleton } from 
 import { PdfViewer, type PdfViewerRef } from "../components/PdfViewer";
 import { formatDateTime } from "../lib/formatters";
 import { PaperActionBar } from "../components/papers/PaperActionBar";
+import { getErrorMessage } from "../lib/errors";
 import { getGitLabAuthKind } from "../lib/gitlabAuth";
 
 interface SelfHostedGitLabInstance {
@@ -155,7 +156,7 @@ function PaperDetailPage() {
         return;
       }
       const isCompile = paper.trackedFile?.pdfSourceType === "compile";
-      setBuildError(error instanceof Error ? error.message : (isCompile ? "Failed to compile" : "Failed to fetch"));
+      setBuildError(getErrorMessage(error, isCompile ? "Failed to compile" : "Failed to fetch"));
     } finally {
       setIsLocallyBuilding(false);
     }

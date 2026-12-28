@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { getFunctionName, type FunctionReference } from "convex/server";
+import type { ConvexError } from "convex/values";
 import { refreshRepository, refreshRepositoryInternal } from "../sync";
 
 vi.mock("../auth", () => ({ auth: { getUserId: async () => "user" } }));
@@ -23,6 +24,7 @@ function fixture(options: {
   changedFiles?: string[];
   blobHashes?: Record<string, string>;
   latestCommitError?: Error;
+  retryAfter?: number;
 }) {
   const runQuery = vi.fn(async (ref: FunctionReference<"query">, _args: Record<string, unknown>) => {
     void _args;
@@ -39,7 +41,8 @@ function fixture(options: {
   const runMutation = vi.fn(async (ref: FunctionReference<"mutation">, _args: Record<string, unknown>) => {
     void _args;
     switch (getFunctionName(ref)) {
-      case "sync:checkAndRecordRateLimit": return { allowed: true };
+      case "sync:checkAndRecordRateLimit":
+        return options.retryAfter ? { allowed: false, retryAfter: options.retryAfter } : { allowed: true };
       case "sync:tryAcquireSyncLock": return { acquired: true, attemptId: "attempt" };
       case "sync:updateRepositoryAfterSync": return { success: true };
       default: return null;
@@ -133,7 +136,7 @@ describe("repository refresh", () => {
     expect(mutations(expected)).toEqual([expect.objectContaining({ id: "paper-c" })]);
   });
 
-  it("records failures on the repository; the public action rethrows them", async () => {
+  it("records failures on the repository; the public action reports a safe summary", async () => {
     const failure = { papers: [], latestCommitError: new Error("Repository not found") };
     const internal = fixture(failure);
     const result = await internalRefresh(internal.ctx, { repositoryId: "repo", userId: "user" });
@@ -143,6 +146,14 @@ describe("repository refresh", () => {
     ]);
 
     const external = fixture(failure);
-    await expect(publicRefresh(external.ctx, { repositoryId: "repo" })).rejects.toThrow(result.reason);
+    const error = await publicRefresh(external.ctx, { repositoryId: "repo" }).catch((e: unknown) => e);
+    // Only ConvexError data reaches clients in production.
+    expect((error as ConvexError<string>).data).toContain("Repository not found or access denied.");
+  });
+
+  it("tells the user how long a rate limit lasts", async () => {
+    const { ctx } = fixture({ papers: [], retryAfter: 5000 });
+    const error = await publicRefresh(ctx, { repositoryId: "repo" }).catch((e: unknown) => e);
+    expect((error as ConvexError<string>).data).toBe("Rate limit exceeded. Try again in 5 seconds.");
   });
 });

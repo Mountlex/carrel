@@ -18,7 +18,7 @@ Carrel collects data. All categories below are declared linked to the user's ide
 | Performance Data | Compilation-service logs record job duration and process memory measurements with request correlation identifiers. |
 | Other Diagnostic Data | Compilation errors and job status are retained with paper/account associations. |
 
-The mobile privacy manifest already declares Name, Email Address, User ID, and Device ID. The App Store answers also need to reflect the service behind the app; the native manifest is not the complete evidence for the label.
+The mobile privacy manifest already declares Name, Email Address, User ID, Device ID, and Other User Content. The App Store answers also need to reflect the service behind the app; the native manifest is not the complete evidence for the label.
 
 ## Maintenance notes
 
@@ -26,7 +26,7 @@ The mobile privacy manifest already declares Name, Email Address, User ID, and D
 - Photos or Videos includes the stored OAuth profile-picture references. The app does not offer camera capture or a photo-library upload flow.
 - Performance and diagnostic categories include service-side operation. Request correlation is retained; no anonymization guarantee has been asserted. No production log contents were inspected for this declaration. Reassess additional hosting/SDK telemetry when those integrations change.
 - The schema has optional phone fields inherited from authentication support, but the inspected sign-in providers do not collect a phone number. Schema capacity alone does not establish actual collection.
-- The public privacy policy should explicitly cover mobile device identifiers, push tokens, and notification preferences. Its retention and encryption wording also needs to match the service's actual operations.
+- The public privacy policy covers mobile device identifiers, push tokens, notification preferences, and account deletion (updated December 28, 2026). Its promise that remaining copies are deleted within 30 days depends on hosting log and backup retention, which this repository does not control.
 
 ## Local evidence
 

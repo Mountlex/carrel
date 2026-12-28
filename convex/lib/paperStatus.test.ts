@@ -110,3 +110,22 @@ it("records the first build's commit as the last change", async () => {
   });
   expect(await getPaper()).toMatchObject({ needsSync: false, lastAffectedCommitHash: "head" });
 });
+
+it("stores why a repository check failed and clears it after a successful one", async () => {
+  const { t, repositoryId } = await setup();
+  const getRepository = () => t.run(ctx => ctx.db.get(repositoryId));
+  await t.mutation(internal.sync.markRepositorySyncFailure, {
+    repositoryId, error: "Repository not found: owner/repo. private detail", attemptId: "sync",
+  });
+  const failed = await getRepository();
+  expect(failed?.syncStatus).toBe("error");
+  expect(failed?.lastSyncError).toMatch(/^Repository not found or access denied\./);
+  expect(failed?.lastSyncError).not.toContain("private detail");
+
+  await t.mutation(internal.sync.updateRepositoryAfterSync, {
+    id: repositoryId, lastCommitHash: "c2", lastSyncedAt: 2, syncStatus: "idle", attemptId: "sync",
+  });
+  const recovered = await getRepository();
+  expect(recovered?.syncStatus).toBe("idle");
+  expect(recovered?.lastSyncError).toBeUndefined();
+});

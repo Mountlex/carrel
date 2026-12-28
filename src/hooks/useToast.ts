@@ -1,4 +1,5 @@
 import { useState, useCallback } from "react";
+import { getErrorMessage } from "../lib/errors";
 
 export type ToastType = "error" | "success" | "info";
 
@@ -34,8 +35,7 @@ export function useToast() {
   }, []);
 
   const showError = useCallback((error: unknown, fallbackMessage = "An error occurred") => {
-    const message = error instanceof Error ? error.message : fallbackMessage;
-    setToast({ message, type: "error" });
+    setToast({ message: getErrorMessage(error, fallbackMessage), type: "error" });
   }, []);
 
   const showSuccess = useCallback((message: string) => {
@@ -53,20 +53,4 @@ export function useToast() {
     showSuccess,
     clearToast,
   };
-}
-
-/**
- * Extracts a user-friendly error message from various error types.
- * @param error - The error to extract a message from
- * @param fallback - Fallback message if extraction fails
- * @returns A user-friendly error message
- */
-export function getErrorMessage(error: unknown, fallback = "An unexpected error occurred"): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (typeof error === "string") {
-    return error;
-  }
-  return fallback;
 }

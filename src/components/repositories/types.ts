@@ -10,6 +10,7 @@ export interface Repository {
   lastSyncedAt?: number;
   lastCommitTime?: number;
   syncStatus: "idle" | "syncing" | "error";
+  lastSyncError?: string;
   paperSyncStatus?: "in_sync" | "needs_sync" | "never_synced";
   papersWithErrors: number;
   backgroundRefreshEnabled?: boolean | null;

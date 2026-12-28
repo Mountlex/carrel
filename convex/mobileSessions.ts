@@ -6,6 +6,11 @@ import { isActiveSession, MOBILE_CODE_LIFETIME_MS, MOBILE_SESSION_LIFETIME_MS, v
 
 async function revokeSession(ctx: MutationCtx, session: Doc<"mobileSessions">) {
   await ctx.db.patch(session._id, { revokedAt: Date.now() });
+  await unregisterDevice(ctx, session);
+}
+
+// Stop push delivery to a device whose session has ended.
+async function unregisterDevice(ctx: MutationCtx, session: Doc<"mobileSessions">) {
   const sessions = await ctx.db.query("mobileSessions").withIndex("by_user", q => q.eq("userId", session.userId)).collect();
   // A delayed sign-out request must not unregister a newer sign-in on the same device.
   if (sessions.some(other => other._id !== session._id && other.deviceId === session.deviceId && isActiveSession(other))) return;
@@ -108,6 +113,7 @@ export const expireSession = internalMutation({
       await ctx.scheduler.runAt(session.expiresAt, internal.mobileSessions.expireSession, { sessionId });
       return;
     }
+    if (session) await unregisterDevice(ctx, session);
     const tokens = await ctx.db.query("mobileSessionRefreshTokens").withIndex("by_session", q => q.eq("sessionId", sessionId)).take(200);
     for (const token of tokens) await ctx.db.delete(token._id);
     if (tokens.length === 200) {

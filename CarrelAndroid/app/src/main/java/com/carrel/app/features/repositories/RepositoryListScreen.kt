@@ -384,7 +384,7 @@ private fun RepositorySettingsSheet(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         Text(
-            text = "Checks this repository for updates every 5 minutes while background refresh is allowed.",
+            text = "Checks this repository for updates about every 15 minutes while background refresh is allowed.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

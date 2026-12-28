@@ -9,6 +9,7 @@ import { usePdfUpload } from "../hooks/usePdfUpload";
 import type { Id } from "../../convex/_generated/dataModel";
 import { Toast, ConfirmDialog } from "../components/ConfirmDialog";
 import { useToast } from "../hooks/useToast";
+import { getErrorMessage } from "../lib/errors";
 import { getGitLabAuthKind } from "../lib/gitlabAuth";
 import { PaperCardSkeletonGrid, LiveRegion } from "../components/ui";
 import { DropZone } from "../components/DropZone";
@@ -337,7 +338,7 @@ function GalleryPage() {
         setIsSyncing(false);
         return;
       }
-      const message = err instanceof Error ? err.message : "";
+      const message = getErrorMessage(err, "");
       if (message.includes("Rate limit exceeded")) {
         const seconds = message.match(/(\d+) seconds/)?.[1];
         const minutes = seconds ? Math.ceil(parseInt(seconds) / 60) : 5;

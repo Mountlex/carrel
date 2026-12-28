@@ -1,7 +1,9 @@
+import { getErrorMessage } from "./errors";
+
 export type GitLabAuthKind = "cloud" | "selfhosted" | null;
 
 export function getGitLabAuthKind(error: unknown): { kind: GitLabAuthKind; message: string } {
-  const message = error instanceof Error ? error.message : String(error ?? "");
+  const message = getErrorMessage(error, "");
   const normalized = message.toLowerCase();
 
   if (normalized.includes("personal access token") || normalized.includes("self-hosted")) {

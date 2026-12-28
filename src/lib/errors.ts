@@ -1,16 +1,16 @@
-/**
- * Error handling utilities.
- */
+import { ConvexError } from "convex/values";
 
 /**
- * Safely extract error message from unknown error type.
- * Handles Error objects, strings, and other types.
- * @param error - The caught error
- * @returns Error message string
+ * The text of a caught error that can be shown to the user.
+ * Messages meant for users arrive as ConvexError data. For any other server
+ * error the client only sees a technical wrapper, so the fallback is used.
  */
-export function getErrorMessage(error: unknown): string {
-  if (error instanceof Error) {
+export function getErrorMessage(error: unknown, fallback = "Something went wrong. Please try again."): string {
+  if (error instanceof ConvexError) {
+    return typeof error.data === "string" ? error.data : fallback;
+  }
+  if (error instanceof Error && error.message && !error.message.startsWith("[CONVEX")) {
     return error.message;
   }
-  return String(error);
+  return fallback;
 }

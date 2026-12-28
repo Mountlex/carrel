@@ -22,7 +22,7 @@ function PrivacyPolicy() {
       </h1>
 
       <div className="prose prose-gray dark:prose-invert max-w-none">
-        <p className="text-sm text-gray-500 dark:text-gray-400">Last updated: February 2, 2026</p>
+        <p className="text-sm text-gray-500 dark:text-gray-400">Last updated: December 28, 2026</p>
 
         <section className="mt-8">
           <h2 className="text-xl font-medium text-gray-900 dark:text-gray-100">Overview</h2>
@@ -50,6 +50,10 @@ function PrivacyPolicy() {
             If you sign in with email/password, we store your email address and a securely
             hashed password.
           </p>
+          <p className="mt-2 text-gray-600 dark:text-gray-400">
+            If you connect Overleaf or a self-hosted GitLab instance, we store the email address
+            or instance address you enter and your access token (encrypted).
+          </p>
 
           <h3 className="mt-4 text-lg font-medium text-gray-800 dark:text-gray-200">Repository Data</h3>
           <p className="mt-2 text-gray-600 dark:text-gray-400">
@@ -59,16 +63,39 @@ function PrivacyPolicy() {
             <li>Repository URL and name</li>
             <li>File paths you choose to track</li>
             <li>PDF files and thumbnails (cached for performance)</li>
-            <li>Paper metadata (titles, annotations you add)</li>
+            <li>Paper metadata (titles, authors)</li>
+            <li>Commit details (commit identifiers, messages, times, and author names)</li>
+            <li>Build results and error logs</li>
+          </ul>
+          <p className="mt-2 text-gray-600 dark:text-gray-400">
+            If you upload a PDF directly, we store the file, its title, and a thumbnail.
+          </p>
+          <p className="mt-2 text-gray-600 dark:text-gray-400">
+            Papers are private unless you make them public. Anyone with the link of a public paper
+            can read its PDF and see its title and authors.
+          </p>
+
+          <h3 className="mt-4 text-lg font-medium text-gray-800 dark:text-gray-200">Device and Notification Data</h3>
+          <p className="mt-2 text-gray-600 dark:text-gray-400">
+            When you sign in on a mobile device, we store:
+          </p>
+          <ul className="mt-2 list-disc pl-6 text-gray-600 dark:text-gray-400">
+            <li>A device identifier, so that you can stay signed in on that device</li>
+            <li>
+              If you allow notifications: a push token, the platform and app version, and when the
+              device was last registered
+            </li>
+            <li>Your notification preferences</li>
           </ul>
 
           <h3 className="mt-4 text-lg font-medium text-gray-800 dark:text-gray-200">Usage Data</h3>
           <p className="mt-2 text-gray-600 dark:text-gray-400">
-            We collect basic usage information to improve the service:
+            We collect basic usage information to run, secure, and improve the service:
           </p>
           <ul className="mt-2 list-disc pl-6 text-gray-600 dark:text-gray-400">
-            <li>When you sign in and use the app</li>
-            <li>Errors that occur during operation</li>
+            <li>When you sign in, and when your sessions start and expire</li>
+            <li>When you refresh or build papers, to limit excessive use</li>
+            <li>Errors, duration, and memory use of paper builds</li>
           </ul>
         </section>
 
@@ -77,6 +104,7 @@ function PrivacyPolicy() {
           <ul className="mt-3 list-disc pl-6 text-gray-600 dark:text-gray-400">
             <li>To provide the Carrel service (syncing papers, generating previews)</li>
             <li>To authenticate you and secure your account</li>
+            <li>To send the notifications you turn on</li>
             <li>To communicate with you about your account if necessary</li>
             <li>To improve the service and fix bugs</li>
           </ul>
@@ -119,6 +147,31 @@ function PrivacyPolicy() {
               </a>
               )
             </li>
+            <li>
+              <strong>Resend</strong> - Delivery of verification and password reset emails (
+              <a href="https://resend.com/legal/privacy-policy" className="text-primary-600 hover:underline dark:text-primary-400">
+                privacy policy
+              </a>
+              )
+            </li>
+            <li>
+              <strong>Apple Push Notification service</strong> - Notifications on iPhone and iPad (
+              <a href="https://www.apple.com/legal/privacy/" className="text-primary-600 hover:underline dark:text-primary-400">
+                privacy policy
+              </a>
+              )
+            </li>
+            <li>
+              <strong>Firebase Cloud Messaging (Google)</strong> - Notifications on Android (
+              <a href="https://policies.google.com/privacy" className="text-primary-600 hover:underline dark:text-primary-400">
+                privacy policy
+              </a>
+              )
+            </li>
+            <li>
+              <strong>Overleaf</strong> and <strong>self-hosted GitLab</strong> - Repository access,
+              only if you connect them
+            </li>
           </ul>
         </section>
 
@@ -126,9 +179,13 @@ function PrivacyPolicy() {
           <h2 className="text-xl font-medium text-gray-900 dark:text-gray-100">Data Retention</h2>
           <p className="mt-3 text-gray-600 dark:text-gray-400">
             We retain your data for as long as your account is active. If you delete your account,
-            we will delete your personal data within 30 days. Cached PDFs and thumbnails may be
-            retained longer for performance purposes but are not linked to your identity after
-            account deletion.
+            we delete your account data, papers, PDFs, and thumbnails from our database and file
+            storage. Any remaining copies, such as server logs and backups, are deleted within
+            30 days.
+          </p>
+          <p className="mt-3 text-gray-600 dark:text-gray-400">
+            When you sign out of the mobile app, or your session expires, we remove that
+            device&apos;s push token.
           </p>
         </section>
 
@@ -149,21 +206,22 @@ function PrivacyPolicy() {
         <section className="mt-8">
           <h2 className="text-xl font-medium text-gray-900 dark:text-gray-100">Security</h2>
           <p className="mt-3 text-gray-600 dark:text-gray-400">
-            We take security seriously. All data is transmitted over HTTPS. OAuth tokens are
-            encrypted at rest. We do not store your GitHub or GitLab passwords.
+            We take security seriously. All data is transmitted over HTTPS. Access tokens for
+            GitHub, GitLab, and Overleaf are encrypted at rest. We do not store your GitHub or
+            GitLab passwords.
           </p>
         </section>
 
         <section className="mt-8">
           <h2 className="text-xl font-medium text-gray-900 dark:text-gray-100">Mobile App</h2>
           <p className="mt-3 text-gray-600 dark:text-gray-400">
-            The Carrel mobile app (Android and iOS) collects the same data as the web app.
-            Additionally:
+            The Carrel mobile app (Android and iOS) collects the same data as the web app, plus
+            the device and notification data described above. On your device:
           </p>
           <ul className="mt-2 list-disc pl-6 text-gray-600 dark:text-gray-400">
-            <li>PDFs are cached locally on your device for offline viewing</li>
+            <li>PDFs, your paper list, and your reading position are stored for offline viewing</li>
             <li>Authentication tokens are stored securely in encrypted storage</li>
-            <li>No data is shared with other apps on your device</li>
+            <li>Papers are shared with other apps only when you choose to share or export them</li>
           </ul>
         </section>
 

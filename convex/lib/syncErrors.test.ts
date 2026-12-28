@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeRepositorySyncError, summarizeBuildError } from "./syncErrors";
+import { normalizeRepositorySyncError, summarizeBuildError, summarizeRepositoryError } from "./syncErrors";
 
 describe("normalizeRepositorySyncError", () => {
   it("normalizes nested Overleaf authentication errors", () => {
@@ -55,5 +55,26 @@ describe("summarizeBuildError", () => {
   it("does not expose unexpected internal error details", () => {
     expect(summarizeBuildError(new Error("Database failure: secret")))
       .toBe("The paper could not be built. Open the paper's build log for details.");
+  });
+});
+
+describe("summarizeRepositoryError", () => {
+  it.each([
+    ["Failed to get Overleaf commit: remote: Enter your Git authentication token", "Overleaf authentication failed."],
+    ["Overleaf credentials not configured.", "Overleaf is not connected."],
+    ["LATEX_SERVICE_URL not configured. Required for Overleaf support.", "Overleaf projects are not supported"],
+    ["GitLab token expired. Please disconnect and reconnect your GitLab account in Settings.", "GitLab authentication failed."],
+    ["GitLab API error: 401 Unauthorized - private detail", "GitLab authentication failed."],
+    ["Not authenticated with GitHub", "GitHub authentication failed."],
+    ["Authentication failed for Lab. Your Personal Access Token may be expired or invalid.", "Self-hosted GitLab access failed."],
+    ["Repository not found: owner/secret-name. Check that you have access to this repository.", "Repository not found or access denied."],
+    ["Invalid repository URL: \"x\". Expected format: https://github.com/owner/repo", "This link is not supported."],
+    ["Request timed out after 30000ms", "The repository host took too long"],
+    ["Token is not encrypted. All tokens must be encrypted. Please re-authenticate to encrypt your tokens.", "Your saved login can no longer be used."],
+    ["Failed to get Overleaf commit: private remote output", "The repository could not be reached."],
+  ])("reports %j without provider output", (message, expected) => {
+    const summary = summarizeRepositoryError(new Error(`Uncaught Error: ${message}`));
+    expect(summary).toContain(expected);
+    expect(summary).not.toMatch(/private|secret-name|LATEX_SERVICE_URL/);
   });
 });

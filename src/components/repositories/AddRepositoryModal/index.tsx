@@ -1,4 +1,5 @@
 import { useState, useMemo } from "react";
+import { getErrorMessage } from "../../../lib/errors";
 import type { AddRepositoryTab, GitRepo, SelfHostedGitLabInstance } from "../types";
 import { GitHubTab } from "./GitHubTab";
 import { GitLabTab } from "./GitLabTab";
@@ -87,7 +88,7 @@ export function AddRepositoryModal({
   }, [gitlabRepos, repoSearch]);
 
   const getRepositoryErrorMessage = (err: unknown): string => {
-    const message = err instanceof Error ? err.message : "";
+    const message = getErrorMessage(err, "");
     const lowerMessage = message.toLowerCase();
 
     // Provide user-friendly messages for common patterns, otherwise show the detailed backend error

@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { convexTest } from "convex-test";
 import schema from "../schema";
 import { api, internal } from "../_generated/api";
+import type { Id } from "../_generated/dataModel";
+import type { MutationCtx } from "../_generated/server";
 import { challengeForVerifier, isActiveSession, MOBILE_CODE_LIFETIME_MS, MOBILE_SESSION_LIFETIME_MS, validChallenge } from "./mobileSessionPolicy";
 
 const modules = import.meta.glob("../**/!(*.*.*)*.*s");
@@ -143,6 +145,26 @@ describe("mobile session lifetime", () => {
     await t.run(ctx => ctx.db.insert("deviceTokens", { userId, token: "apns", platform: "ios", deviceId: "phone", createdAt: Date.now(), lastSeenAt: Date.now() }));
     await t.mutation(internal.mobileSessions.revoke, { tokenHash: "first-token" });
     expect(await t.run(ctx => ctx.db.query("deviceTokens").collect())).toHaveLength(0);
+  });
+
+  it("unregisters push delivery when a session expires, unless the device signed in again", async () => {
+    const register = (userId: Id<"users">) => (ctx: MutationCtx) => ctx.db.insert("deviceTokens", {
+      userId, token: "apns", platform: "ios", deviceId: "phone", createdAt: Date.now(), lastSeenAt: Date.now(),
+    });
+    const expired = await signedIn();
+    await expired.t.run(register(expired.userId));
+    vi.setSystemTime(expired.session.expiresAt);
+    await expired.t.mutation(internal.mobileSessions.expireSession, { sessionId: expired.session.sessionId });
+    expect(await expired.t.run(ctx => ctx.db.query("deviceTokens").collect())).toHaveLength(0);
+
+    const { t, userId, session } = await signedIn();
+    await t.run(register(userId));
+    vi.setSystemTime(session.expiresAt - 1);
+    await t.mutation(internal.mobileSessions.issueCode, { userId, codeHash: "new-code", challenge });
+    await t.mutation(internal.mobileSessions.redeemCode, { codeHash: "new-code", challenge, refreshTokenHash: "new-token", deviceId: "phone" });
+    vi.setSystemTime(session.expiresAt);
+    await t.mutation(internal.mobileSessions.expireSession, { sessionId: session.sessionId });
+    expect(await t.run(ctx => ctx.db.query("deviceTokens").collect())).toHaveLength(1);
   });
 
   it("a delayed old sign-out cannot unregister a new sign-in", async () => {

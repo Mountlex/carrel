@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { mutation, query, internalQuery, internalMutation } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { auth } from "./auth";
@@ -140,13 +140,14 @@ export const add = mutation({
     }
 
     // Validate URL format
+    let protocol: string;
     try {
-      const urlObj = new URL(args.gitUrl);
-      if (!["https:", "http:"].includes(urlObj.protocol)) {
-        throw new Error("Invalid git URL: Only HTTP(S) URLs are supported");
-      }
+      protocol = new URL(args.gitUrl).protocol;
     } catch {
-      throw new Error("Invalid git URL format");
+      throw new ConvexError("Invalid git URL format");
+    }
+    if (!["https:", "http:"].includes(protocol)) {
+      throw new ConvexError("Invalid git URL: Only HTTP(S) URLs are supported");
     }
 
     // Get user's self-hosted GitLab instances to properly detect provider
@@ -160,7 +161,7 @@ export const add = mutation({
       selfHostedInstances.map((i) => ({ url: i.url }))
     );
     if (!parsed) {
-      throw new Error("Invalid git URL. Supported providers: GitHub, GitLab, Overleaf, or configured self-hosted GitLab instances.");
+      throw new ConvexError("Invalid git URL. Supported providers: GitHub, GitLab, Overleaf, or configured self-hosted GitLab instances.");
     }
 
     // For self-hosted GitLab, find the matching instance ID
@@ -176,7 +177,7 @@ export const add = mutation({
 
     // Validate that self-hosted GitLab repos have a valid instance
     if (parsed.provider === "selfhosted-gitlab" && !instanceId) {
-      throw new Error(
+      throw new ConvexError(
         "Could not find a matching self-hosted GitLab instance for this URL. " +
         "Please add the GitLab instance first in the Self-Hosted tab."
       );
@@ -319,7 +320,7 @@ export const addTrackedFile = mutation({
     // Validate file path (prevents path traversal attacks)
     const filePathValidation = validateFilePath(args.filePath);
     if (!filePathValidation.valid) {
-      throw new Error(filePathValidation.error);
+      throw new ConvexError(filePathValidation.error);
     }
 
     const trackedFileData: {
@@ -554,7 +555,7 @@ export const addTrackedFileForMobile = internalMutation({
     // Validate file path
     const filePathValidation = validateFilePath(args.filePath);
     if (!filePathValidation.valid) {
-      throw new Error(filePathValidation.error);
+      throw new ConvexError(filePathValidation.error);
     }
 
     // Determine file type from extension

@@ -8,7 +8,7 @@ import { decidePaperRefresh } from "./lib/paperChanges";
 import { isFileNotFoundError } from "./lib/providers/types";
 import { checkUserRateLimit, type UserRateLimitAction } from "./lib/rateLimit";
 import { resolveBackgroundRefreshEnabled } from "./lib/settings";
-import { normalizeRepositorySyncError, summarizeBuildError } from "./lib/syncErrors";
+import { normalizeRepositorySyncError, summarizeBuildError, summarizeRepositoryError } from "./lib/syncErrors";
 
 interface SyncResult {
   updated: boolean;
@@ -222,7 +222,7 @@ export const resetSyncStatus = mutation({
     }
 
     // Reset the sync status to idle
-    await ctx.db.patch(args.repositoryId, { syncStatus: "idle" });
+    await ctx.db.patch(args.repositoryId, { syncStatus: "idle", lastSyncError: undefined });
     return { success: true };
   },
 });
@@ -351,6 +351,7 @@ export const updateRepositoryAfterSync = internalMutation({
       lastCommitHash: args.lastCommitHash,
       lastSyncedAt: args.lastSyncedAt,
       syncStatus: args.syncStatus,
+      lastSyncError: undefined,
     };
 
     if (args.lastCommitTime !== undefined) {
@@ -387,6 +388,7 @@ export const markRepositorySyncFailure = internalMutation({
     await ctx.db.patch(args.repositoryId, {
       syncStatus: "error",
       lastSyncedAt: now,
+      lastSyncError: summarizeRepositoryError(args.error),
     });
 
     const papers = await ctx.db
@@ -623,7 +625,7 @@ export const refreshRepository = action({
       action: "refresh_repository",
     });
     if (!rateLimitResult.allowed) {
-      throw new Error(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
+      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
     }
 
     const repository = await ctx.runQuery(internal.git.getRepository, {
@@ -635,7 +637,7 @@ export const refreshRepository = action({
 
     const result = await refreshRepositoryForUser(ctx, repository, userId);
     if (result.failed) {
-      throw new Error(result.reason);
+      throw new ConvexError(summarizeRepositoryError(result.reason));
     }
     return result;
   },
@@ -980,7 +982,7 @@ export const buildPaper = action({
       action: "build_paper",
     });
     if (!rateLimitResult.allowed) {
-      throw new Error(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
+      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
     }
 
     // Get paper and related data
@@ -988,7 +990,7 @@ export const buildPaper = action({
     if (!paper) throw new Error("Paper not found");
 
     if (!paper.trackedFileId || !paper.repositoryId) {
-      throw new Error("Paper is not linked to a repository");
+      throw new ConvexError("Paper is not linked to a repository");
     }
 
     const trackedFile = await ctx.runQuery(internal.git.getTrackedFile, { id: paper.trackedFileId });
@@ -1247,7 +1249,7 @@ export const buildPaperForMobile = internalAction({
       action: "build_paper",
     });
     if (!rateLimitResult.allowed) {
-      throw new Error(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
+      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
     }
 
     // Get paper and verify ownership
@@ -1255,7 +1257,7 @@ export const buildPaperForMobile = internalAction({
     if (!paper) throw new Error("Paper not found");
 
     if (!paper.trackedFileId || !paper.repositoryId) {
-      throw new Error("Paper is not linked to a repository");
+      throw new ConvexError("Paper is not linked to a repository");
     }
 
     const repository = await ctx.runQuery(internal.git.getRepository, { id: paper.repositoryId });
@@ -1489,7 +1491,7 @@ export const refreshAllRepositories = action({
       action: "refresh_all_repositories",
     });
     if (!rateLimitResult.allowed) {
-      throw new Error(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
+      throw new ConvexError(`Rate limit exceeded. Try again in ${Math.ceil(rateLimitResult.retryAfter! / 1000)} seconds.`);
     }
 
     // Fetch all repositories at once

@@ -1,3 +1,5 @@
+import { ConvexError } from "convex/values";
+
 // Common weak passwords to reject
 const COMMON_PASSWORDS = new Set([
   "password", "password1", "password123", "qwerty", "qwerty123",
@@ -71,7 +73,7 @@ export const REPOSITORY_VALIDATION_LIMITS = {
  */
 export function validateTitleOrThrow(title: string): void {
   if (title.length > PAPER_VALIDATION_LIMITS.title.maxLength) {
-    throw new Error(`Title must be ${PAPER_VALIDATION_LIMITS.title.maxLength} characters or less`);
+    throw new ConvexError(`Title must be ${PAPER_VALIDATION_LIMITS.title.maxLength} characters or less`);
   }
 }
 
@@ -83,11 +85,11 @@ export function validateTitleOrThrow(title: string): void {
  */
 export function validateAuthorsOrThrow(authors: string[]): void {
   if (authors.length > PAPER_VALIDATION_LIMITS.authors.maxCount) {
-    throw new Error(`Maximum ${PAPER_VALIDATION_LIMITS.authors.maxCount} authors allowed`);
+    throw new ConvexError(`Maximum ${PAPER_VALIDATION_LIMITS.authors.maxCount} authors allowed`);
   }
   for (const author of authors) {
     if (author.length > PAPER_VALIDATION_LIMITS.authors.maxNameLength) {
-      throw new Error(`Author names must be ${PAPER_VALIDATION_LIMITS.authors.maxNameLength} characters or less`);
+      throw new ConvexError(`Author names must be ${PAPER_VALIDATION_LIMITS.authors.maxNameLength} characters or less`);
     }
   }
 }
@@ -116,7 +118,7 @@ export function validatePaperFieldsOrThrow(fields: {
  */
 export function validateRepositoryNameOrThrow(name: string): void {
   if (name.length > REPOSITORY_VALIDATION_LIMITS.name.maxLength) {
-    throw new Error(`Repository name must be ${REPOSITORY_VALIDATION_LIMITS.name.maxLength} characters or less`);
+    throw new ConvexError(`Repository name must be ${REPOSITORY_VALIDATION_LIMITS.name.maxLength} characters or less`);
   }
 }
 

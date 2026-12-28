@@ -13,6 +13,7 @@ import { OverleafSetupModal } from "../components/repositories/OverleafSetupModa
 import { SelfHostedGitLabSetupModal } from "../components/repositories/SelfHostedGitLabSetupModal";
 import type { GitRepo, Repository, SelectedFile } from "../components/repositories/types";
 import { useToast } from "../hooks/useToast";
+import { getErrorMessage } from "../lib/errors";
 import { getGitLabAuthKind } from "../lib/gitlabAuth";
 
 export const Route = createFileRoute("/repositories")({
@@ -197,7 +198,7 @@ function RepositoriesPage() {
         .then(setUserRepos)
         .catch((err) => {
           console.error("Failed to load repos:", err);
-          const errorMessage = err instanceof Error ? err.message : String(err);
+          const errorMessage = getErrorMessage(err, "Failed to load repositories.");
           setGithubLoadError(errorMessage);
           setUserRepos([]);
         })
@@ -222,7 +223,7 @@ function RepositoriesPage() {
             setGitlabRepos([]);
             return;
           }
-          const errorMessage = err instanceof Error ? err.message : String(err);
+          const errorMessage = getErrorMessage(err, "Failed to load repositories.");
           setGitlabLoadError(errorMessage);
           setGitlabRepos([]);
         })
@@ -463,7 +464,7 @@ function RepositoriesPage() {
         setIsCheckingAll(false);
         return;
       }
-      const message = err instanceof Error ? err.message : "";
+      const message = getErrorMessage(err, "");
       if (message.includes("Rate limit exceeded")) {
         const seconds = message.match(/(\d+) seconds/)?.[1];
         const minutes = seconds ? Math.ceil(parseInt(seconds) / 60) : 5;
@@ -487,6 +488,7 @@ function RepositoriesPage() {
       lastSyncedAt: repo.lastSyncedAt,
       lastCommitTime: repo.lastCommitTime,
       syncStatus: repo.syncStatus,
+      lastSyncError: repo.lastSyncError,
       paperSyncStatus: repo.paperSyncStatus,
       papersWithErrors: repo.papersWithErrors,
       backgroundRefreshEnabled: repo.backgroundRefreshEnabled ?? null,
@@ -518,7 +520,7 @@ function RepositoriesPage() {
         <div className="flex max-w-xl flex-col gap-1">
           <h1 className="font-serif text-2xl tracking-tight text-gray-900 dark:text-gray-100">Repositories</h1>
           <p className="text-sm text-gray-500 dark:text-gray-400">
-            Background refresh checks repositories every 5 minutes when allowed in Profile. Each repo can use the default or override.
+            Background refresh checks repositories about every 15 minutes when allowed in Profile. Each repo can use the default or override.
           </p>
         </div>
         <div className="flex items-center gap-2">

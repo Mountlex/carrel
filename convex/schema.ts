@@ -76,6 +76,7 @@ export default defineSchema({
       v.literal("syncing"),
       v.literal("error")
     ),
+    lastSyncError: v.optional(v.string()), // Why the last check failed, safe to show to the user
     backgroundRefreshEnabled: v.optional(v.union(v.boolean(), v.null())),
     // Legacy storage only; see migrations:removeCompilationCacheSettings.
     latexCacheMode: v.optional(v.union(
