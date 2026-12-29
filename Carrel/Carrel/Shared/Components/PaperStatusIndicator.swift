@@ -38,10 +38,11 @@ extension PaperStatus {
 struct PaperStatusIndicator: View {
     let paper: Paper
     var showsDownloadedIndicator: Bool = false
+    var showsIcon = true
 
     var body: some View {
         HStack(spacing: 6) {
-            statusIcon
+            if showsIcon { statusIcon }
             Text(statusText)
                 .font(.subheadline)
         }

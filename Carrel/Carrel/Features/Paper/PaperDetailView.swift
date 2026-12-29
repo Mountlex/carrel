@@ -354,6 +354,30 @@ struct PaperDetailView: View {
         }
     }
 
+    /// The status line itself, with an icon that builds the changes
+    private var updateButton: some View {
+        Button {
+            HapticManager.impact(.light)
+            Task { await viewModel.build() }
+        } label: {
+            HStack(spacing: 6) {
+                PaperStatusIndicator(paper: viewModel.paper, showsIcon: false)
+                Image(systemName: "arrow.clockwise.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(GlassTheme.accent)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // The touch area is taller than the line, except with large text.
+        .padding(.vertical, dynamicTypeSize.isAccessibilitySize ? 0 : -11)
+        .accessibilityLabel("Update PDF")
+        .accessibilityValue("Changes available")
+        .accessibilityHint("Builds the PDF from the latest changes")
+        .accessibilityIdentifier("reader_update_button")
+    }
+
     private var infoPanel: some View {
         return VStack(alignment: .leading, spacing: 8) {
             let headerLayout = dynamicTypeSize.isAccessibilitySize
@@ -391,25 +415,14 @@ struct PaperDetailView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                } else if viewModel.paper.status == .pending, viewModel.paper.canBuild {
+                    updateButton
                 } else {
-                    VStack(alignment: dynamicTypeSize.isAccessibilitySize ? .leading : .trailing, spacing: 4) {
-                        // Use the rich status indicator for detail view
-                        PaperStatusIndicator(
-                            paper: viewModel.paper,
-                            showsDownloadedIndicator: viewModel.paper.status == .synced && isPaperCached
-                        )
-                        if viewModel.paper.status == .pending, viewModel.paper.canBuild {
-                            Button("Update PDF") {
-                                HapticManager.impact(.light)
-                                Task { await viewModel.build() }
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(GlassTheme.accent)
-                            .frame(minHeight: 44)
-                            .accessibilityHint("Builds the PDF from the latest changes")
-                            .accessibilityIdentifier("reader_update_button")
-                        }
-                    }
+                    // Use the rich status indicator for detail view
+                    PaperStatusIndicator(
+                        paper: viewModel.paper,
+                        showsDownloadedIndicator: viewModel.paper.status == .synced && isPaperCached
+                    )
                 }
             }
 
