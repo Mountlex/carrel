@@ -22,6 +22,14 @@ struct PDFReturnPoint {
         self.position = position
         pageIndex = index
     }
+
+    func restore(in view: PDFView) {
+        position.restore(in: view)
+        // PDFKit takes the page of a destination for the current one, here the page at the top edge.
+        // Name the page that was being read instead, at the same place.
+        guard let page = view.document?.page(at: pageIndex), page != view.currentPage else { return }
+        view.go(to: PDFDestination(page: page, at: view.convert(view.bounds.origin, to: page)))
+    }
 }
 
 /// Page and table-of-contents state of the visible PDF.
@@ -73,7 +81,7 @@ final class PDFReaderController {
     /// Return to where the last jump started, with the same zoom.
     func goBack() {
         guard let view, let last = returnPoints.popLast() else { return }
-        last.position.restore(in: view)
+        last.restore(in: view)
         updatePage()
     }
 

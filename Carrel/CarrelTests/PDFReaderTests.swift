@@ -279,6 +279,26 @@ struct PDFReaderTests {
         #expect(controller.returnPageIndex == nil)
     }
 
+    @Test func backShowsThePageThatWasBeingRead() throws {
+        let view = readerView()
+        let document = try #require(PDFDocument(data: pdfData(pageCount: 12)))
+        view.document = document
+        view.layoutIfNeeded()
+        let controller = PDFReaderController()
+        controller.attach(view)
+        // The last page cannot reach the top edge, so the end of the page before it stays visible.
+        controller.goToPage(11)
+        controller.updatePage()
+        let start = try #require(PDFReadingPosition(in: view))
+        #expect(start.pageIndex == 10)
+        controller.goToPage(2)
+        controller.updatePage()
+        #expect(controller.returnPageIndex == 11)
+        controller.goBack()
+        #expect(controller.pageIndex == 11)
+        #expect(try !#require(PDFReadingPosition(in: view)).isElsewhere(than: start))
+    }
+
     @Test func jumpingToTheVisiblePageOffersNoWayBack() throws {
         let view = readerView()
         view.document = PDFDocument(data: pdfData())
