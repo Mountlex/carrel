@@ -214,6 +214,21 @@ final class GalleryViewModel: SubscribableViewModel {
         }
     }
 
+    /// The paper as the library has it now
+    func paper(id: String) -> Paper? {
+        papers.first { $0.id == id }
+    }
+
+    func menuOptions(for paper: Paper) -> PaperMenuOptions {
+        PaperMenuOptions(
+            canBuild: paper.canBuild,
+            isBuilding: isPaperBuilding(paper),
+            isKeptOffline: keptOfflinePaperIDs.contains(paper.id),
+            canKeepOffline: paper.pdfUrl != nil && !savingOfflinePaperIDs.contains(paper.id),
+            isDeleting: deletingPaperIds.contains(paper.id)
+        )
+    }
+
     func isPaperBuilding(_ paper: Paper) -> Bool {
         paper.buildStatus == "building" || buildCoordinator.isBuilding(paperID: paper.id)
     }

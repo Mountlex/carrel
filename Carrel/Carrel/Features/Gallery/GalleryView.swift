@@ -231,71 +231,18 @@ struct GalleryView: View {
             ScrollView {
                 LazyVGrid(columns: columns, spacing: 16) {
                     ForEach(visiblePapers) { paper in
-                        let isDeletingPaper = viewModel.deletingPaperIds.contains(paper.id)
-                        let isOpening = openingPaperId == paper.id
-
-                        Button { openPaper(paper) } label: {
-                        PaperCard(
-                            paper: paper,
-                            isSyncing: viewModel.isPaperBuilding(paper),
-                            isOffline: isOffline || authManager.isUsingCachedSession,
-                            isCached: viewModel.isPaperCached(paper.id),
-                            isPreviousVersionCached: viewModel.isPreviousVersionCached(paper.id),
-                            isKeptOffline: viewModel.keptOfflinePaperIDs.contains(paper.id)
+                        let id = paper.id
+                        GalleryPaperItem(
+                            paperID: id,
+                            options: viewModel.menuOptions(for: paper),
+                            isOpening: openingPaperId == id,
+                            open: { if let paper = viewModel.paper(id: id) { openPaper(paper) } },
+                            perform: { action in
+                                if let paper = viewModel.paper(id: id) { perform(action, on: paper) }
+                            },
+                            card: { GalleryPaperCard(paper: paper, viewModel: viewModel) }
                         )
-                        .scaleEffect(isOpening ? 0.97 : 1.0)
-                        .opacity(isOpening ? 0.68 : 1.0)
-                        .animation(reduceMotion ? nil : GlassTheme.quickMotion, value: openingPaperId)
-                        .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("gallery_paper_card_\(paper.id)")
-                        .accessibilityAddTraits(.isButton)
-                        .contextMenu {
-                            if paper.canBuild {
-                                Button {
-                                    Task {
-                                        await viewModel.buildPaper(paper)
-                                    }
-                                } label: {
-                                    Label("Update PDF", systemImage: "arrow.clockwise")
-                                }
-                                .disabled(viewModel.isPaperBuilding(paper))
-
-                                Button {
-                                    Task {
-                                        await viewModel.buildPaper(paper, force: true)
-                                    }
-                                } label: {
-                                    Label("Rebuild PDF", systemImage: "hammer")
-                                }
-                                .disabled(viewModel.isPaperBuilding(paper))
-                            }
-
-                            if viewModel.keptOfflinePaperIDs.contains(paper.id) {
-                                Button("Stop Keeping Offline", systemImage: "arrow.down.circle.fill") {
-                                    Task { await viewModel.setKeptOffline(paper, false) }
-                                }
-                            } else {
-                                Button("Keep Offline", systemImage: "arrow.down.circle") {
-                                    Task { await viewModel.setKeptOffline(paper, true) }
-                                }
-                                .disabled(paper.pdfUrl == nil || viewModel.savingOfflinePaperIDs.contains(paper.id))
-                            }
-
-                            Divider()
-
-                            Button(role: .destructive) {
-                                paperToDelete = paper
-                            } label: {
-                                if isDeletingPaper {
-                                    Label("Deleting...", systemImage: "hourglass")
-                                } else {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                            .disabled(isDeletingPaper)
-                        }
+                        .equatable()
                     }
                 }
                 .padding(16)
@@ -332,6 +279,14 @@ struct GalleryView: View {
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading papers")
+    }
+
+    private func perform(_ action: PaperMenuAction, on paper: Paper) {
+        switch action {
+        case .build(let force): Task { await viewModel.buildPaper(paper, force: force) }
+        case .keepOffline(let keep): Task { await viewModel.setKeptOffline(paper, keep) }
+        case .delete: paperToDelete = paper
+        }
     }
 
     @discardableResult
