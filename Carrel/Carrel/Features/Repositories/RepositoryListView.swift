@@ -79,7 +79,7 @@ struct RepositoryListView: View {
                 }
             }
             .task(id: retryRequest) { await viewModel.runSubscription() }
-            .confirmationDialog(
+            .alert(
                 "Delete Repository?",
                 isPresented: .init(
                     get: { repositoryToDelete != nil },

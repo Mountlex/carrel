@@ -158,7 +158,7 @@ struct GalleryView: View {
                 openedPaper = nil
                 paperUpdateTask?.cancel()
             }
-            .confirmationDialog("Delete paper?", isPresented: Binding(
+            .alert("Delete paper?", isPresented: Binding(
                 get: { paperToDelete != nil }, set: { if !$0 { paperToDelete = nil } }
             ), presenting: paperToDelete) { paper in
                 Button("Delete Paper", role: .destructive) {
